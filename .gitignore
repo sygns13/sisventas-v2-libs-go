@@ -1,0 +1,44 @@
+# Secretos y certificados (PLT-R5: nunca en git)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.cer
+*.p12
+*.pfx
+*.jks
+*.keystore
+acme.json
+secrets/
+certs/
+
+# Go
+go.work
+go.work.sum
+/bin/
+*.exe
+*.test
+*.out
+coverage.*
+
+# Node / front
+node_modules/
+dist/
+
+# Rust / Java
+target/
+
+# Datos locales
+*.sql.gz
+*.dump
+volumes/
+tmp/
+
+# IDE / SO
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

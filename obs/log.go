@@ -42,16 +42,29 @@ func TenantID(ctx context.Context) string {
 // Redactado reemplaza el valor de atributos sensibles.
 const Redactado = "[REDACTADO]"
 
-// claves (subcadenas, en minúsculas) cuyo valor nunca se registra.
-var clavesSensibles = []string{
-	"password", "contrasena", "contraseña", "secret", "secreto", "token",
-	"authorization", "cookie", "api_key", "apikey", "private_key", "llave",
-}
+// Claves cuyo valor nunca se registra: secretos y datos personales
+// (H-PLT-06, ADR-020). subcadenas: se buscan dentro de la clave; segmentos:
+// deben ser una parte completa de la clave separada por _ . - (evita que
+// "ruc" coincida con "estructura").
+var (
+	subcadenasSensibles = []string{
+		"password", "contrasena", "contraseña", "secret", "secreto", "token",
+		"authorization", "cookie", "api_key", "apikey", "private_key", "llave",
+		"email", "correo", "documento", "telefono", "teléfono", "celular",
+		"direccion", "dirección",
+	}
+	segmentosSensibles = map[string]bool{"dni": true, "ruc": true, "ce": true, "pasaporte": true}
+)
 
 func esSensible(k string) bool {
 	k = strings.ToLower(k)
-	for _, s := range clavesSensibles {
+	for _, s := range subcadenasSensibles {
 		if strings.Contains(k, s) {
+			return true
+		}
+	}
+	for seg := range strings.FieldsFuncSeq(k, func(r rune) bool { return r == '_' || r == '.' || r == '-' }) {
+		if segmentosSensibles[seg] {
 			return true
 		}
 	}

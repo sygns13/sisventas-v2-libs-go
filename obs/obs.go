@@ -69,46 +69,58 @@ func SetupWith(ctx context.Context, svc string, cfg Config) (shutdown func(conte
 		return errors.Join(errs...)
 	}
 
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{}, propagation.Baggage{}))
+	// fallar cierra lo ya creado; los globales se registran solo si todo salió bien.
+	fallar := func(msg string, err error) (func(context.Context) error, error) {
+		_ = shutdown(ctx)
+		return nil, fmt.Errorf("obs: %s: %w", msg, err)
+	}
 
 	tpOpts := []sdktrace.TracerProviderOption{sdktrace.WithResource(res)}
 	handlers := fanout{slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lvl})}
+	var mp *sdkmetric.MeterProvider
+	var lp *sdklog.LoggerProvider
 
 	if cfg.OTelEndpoint != "" {
 		// Los exportadores gRPC conectan de forma perezosa: no bloquean aquí.
 		te, err := otlptracegrpc.New(ctx, otlptracegrpc.WithEndpointURL(cfg.OTelEndpoint))
 		if err != nil {
-			return nil, fmt.Errorf("obs: exportador de trazas: %w", err)
+			return fallar("exportador de trazas", err)
 		}
+		closers = append(closers, te.Shutdown)
 		tpOpts = append(tpOpts, sdktrace.WithBatcher(te))
 
 		me, err := otlpmetricgrpc.New(ctx, otlpmetricgrpc.WithEndpointURL(cfg.OTelEndpoint))
 		if err != nil {
-			return nil, fmt.Errorf("obs: exportador de métricas: %w", err)
+			return fallar("exportador de métricas", err)
 		}
-		mp := sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
+		mp = sdkmetric.NewMeterProvider(sdkmetric.WithResource(res),
 			sdkmetric.WithReader(sdkmetric.NewPeriodicReader(me)))
-		otel.SetMeterProvider(mp)
 		closers = append(closers, mp.Shutdown)
 
 		le, err := otlploggrpc.New(ctx, otlploggrpc.WithEndpointURL(cfg.OTelEndpoint))
 		if err != nil {
-			_ = shutdown(ctx)
-			return nil, fmt.Errorf("obs: exportador de logs: %w", err)
+			return fallar("exportador de logs", err)
 		}
-		lp := sdklog.NewLoggerProvider(sdklog.WithResource(res),
+		lp = sdklog.NewLoggerProvider(sdklog.WithResource(res),
 			sdklog.WithProcessor(sdklog.NewBatchProcessor(le)))
-		otel.SetLoggerProvider(lp)
 		closers = append(closers, lp.Shutdown)
 		handlers = append(handlers, levelFilter{min: lvl,
 			Handler: otelslog.NewHandler(svc, otelslog.WithLoggerProvider(lp))})
 	}
 
+	// tp.Shutdown cierra también te; te.Shutdown repetido no falla.
 	tp := sdktrace.NewTracerProvider(tpOpts...)
-	otel.SetTracerProvider(tp)
 	closers = append(closers, tp.Shutdown)
 
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{}, propagation.Baggage{}))
+	otel.SetTracerProvider(tp)
+	if mp != nil {
+		otel.SetMeterProvider(mp)
+	}
+	if lp != nil {
+		otel.SetLoggerProvider(lp)
+	}
 	slog.SetDefault(slog.New(NewHandler(handlers)))
 	return shutdown, nil
 }

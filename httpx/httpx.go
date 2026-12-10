@@ -25,7 +25,11 @@ type Config struct {
 	ReadTimeout       time.Duration `env:"HTTP_READ_TIMEOUT" default:"15s"`
 	WriteTimeout      time.Duration `env:"HTTP_WRITE_TIMEOUT" default:"30s"`
 	IdleTimeout       time.Duration `env:"HTTP_IDLE_TIMEOUT" default:"60s"`
-	// HandlerTimeout: deadline del context de cada petición (< WriteTimeout).
+	// HandlerTimeout: deadline del context de cada petición. Es cooperativo:
+	// el handler debe respetar r.Context(); si no escribió nada al terminar
+	// con el deadline vencido, se responde 503. Un handler que ignora el
+	// contexto y supera WriteTimeout deja al cliente sin respuesta. Debe ser
+	// menor que WriteTimeout; si no, se ajusta a WriteTimeout - 10 % (con aviso).
 	HandlerTimeout time.Duration `env:"HTTP_HANDLER_TIMEOUT" default:"25s"`
 	// ReadyTimeout: deadline de cada verificación de /health/ready.
 	ReadyTimeout time.Duration `env:"HTTP_READY_TIMEOUT" default:"2s"`
@@ -60,13 +64,21 @@ func (c Config) withDefaults() Config {
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
+	if c.HandlerTimeout >= c.WriteTimeout {
+		ajustado := c.WriteTimeout - c.WriteTimeout/10
+		c.Logger.Warn("HandlerTimeout >= WriteTimeout: se ajusta para poder responder 503",
+			slog.Duration("handler_timeout", c.HandlerTimeout),
+			slog.Duration("write_timeout", c.WriteTimeout),
+			slog.Duration("ajustado", ajustado))
+		c.HandlerTimeout = ajustado
+	}
 	return c
 }
 
 // NewServer crea el *http.Server con Handler(cfg, routes) y los timeouts de cfg.
 // Usar Run para servir con apagado ordenado.
 func NewServer(cfg Config, routes func(r chi.Router)) *http.Server {
-	cfg = cfg.withDefaults()
+	cfg = cfg.withDefaults() // ya ajustado: Handler no repite el aviso
 	return &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           Handler(cfg, routes),
@@ -106,9 +118,13 @@ func Run(ctx context.Context, srv *http.Server, grace time.Duration) error {
 	return Serve(ctx, srv, ln, grace)
 }
 
-// Serve es Run sobre un listener existente.
+// Serve es Run sobre un listener existente. Al terminar ctx deja de aceptar
+// conexiones y espera hasta grace a las peticiones en curso; vencido el plazo,
+// cancela sus contextos y cierra las conexiones que queden.
 func Serve(ctx context.Context, srv *http.Server, ln net.Listener, grace time.Duration) error {
-	srv.BaseContext = func(net.Listener) context.Context { return context.WithoutCancel(ctx) }
+	base, cancelBase := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelBase()
+	srv.BaseContext = func(net.Listener) context.Context { return base }
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()
 	select {
@@ -116,9 +132,14 @@ func Serve(ctx context.Context, srv *http.Server, ln net.Listener, grace time.Du
 		return err
 	case <-ctx.Done():
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
+	sctx, cancel := context.WithTimeout(base, grace)
 	defer cancel()
 	err := srv.Shutdown(sctx)
+	if err != nil {
+		// Plazo vencido: cortar handlers (ADR-007) y conexiones activas.
+		cancelBase()
+		err = errors.Join(err, srv.Close())
+	}
 	if e := <-errc; !errors.Is(e, http.ErrServerClosed) {
 		err = errors.Join(err, e)
 	}

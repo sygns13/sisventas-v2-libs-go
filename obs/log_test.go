@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"testing"
+	"time"
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
@@ -61,5 +62,35 @@ func TestSetupWith_SinEndpoint(t *testing.T) {
 	}
 	if _, err := SetupWith(context.Background(), "x", Config{LogLevel: "ruido"}); err == nil {
 		t.Fatal("nivel inválido debía fallar")
+	}
+}
+
+func TestEsSensible_DatosPersonales(t *testing.T) {
+	for _, k := range []string{"email", "cliente_email", "Correo", "dni", "cliente_dni", "ruc", "proveedor.ruc",
+		"numero_documento", "telefono", "celular", "direccion", "access_token", "Authorization"} {
+		if !esSensible(k) {
+			t.Errorf("%q debía enmascararse", k)
+		}
+	}
+	for _, k := range []string{"estructura", "instruccion", "status", "route", "trace_id", "tenant_id", "producto_id"} {
+		if esSensible(k) {
+			t.Errorf("%q no debía enmascararse", k)
+		}
+	}
+}
+
+func TestSetupWith_ConEndpoint(t *testing.T) {
+	// Los exportadores conectan de forma perezosa: no requiere collector.
+	shutdown, err := SetupWith(context.Background(), "prueba",
+		Config{OTelEndpoint: "http://127.0.0.1:1", Env: "ci", LogLevel: "info"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	inicio := time.Now()
+	_ = shutdown(ctx) // sin collector el vaciado falla; debe volver al vencer el plazo
+	if d := time.Since(inicio); d > 2*time.Second {
+		t.Fatalf("shutdown tardó %s con plazo de 500ms", d)
 	}
 }

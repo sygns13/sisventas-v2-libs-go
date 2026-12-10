@@ -326,3 +326,102 @@ func TestConfig_Defaults(t *testing.T) {
 		t.Fatalf("%+v", srv)
 	}
 }
+
+// Handler que ignora el contexto: al terminar sin escribir, igual recibe 503.
+func TestHandlerTimeout_HandlerIgnoraContexto(t *testing.T) {
+	srv, _ := servidor(t, Config{HandlerTimeout: 50 * time.Millisecond}, func(r chi.Router) {
+		r.Get("/terco", func(http.ResponseWriter, *http.Request) { time.Sleep(150 * time.Millisecond) })
+	})
+	res, err := http.Get(srv.URL + "/terco")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := leerProblema(t, res); p.Status != 503 {
+		t.Fatalf("%+v", p)
+	}
+}
+
+func TestConfig_HandlerTimeoutSeAjustaAWriteTimeout(t *testing.T) {
+	buf := &syncBuf{}
+	c := Config{WriteTimeout: 10 * time.Second, HandlerTimeout: 20 * time.Second,
+		Logger: obs.NewJSONLogger(buf, slog.LevelInfo)}.withDefaults()
+	if c.HandlerTimeout != 9*time.Second {
+		t.Fatalf("HandlerTimeout = %s", c.HandlerTimeout)
+	}
+	if l := buf.lineas(); len(l) != 1 || l[0]["level"] != "WARN" {
+		t.Fatalf("aviso: %v", l)
+	}
+}
+
+// Vencido el plazo de apagado, se cancelan los handlers en curso.
+func TestServe_PlazoVencidoCancelaHandlers(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entro := make(chan struct{})
+	corto := make(chan error, 1)
+	srv := NewServer(Config{}, func(r chi.Router) {
+		r.Get("/largo", func(w http.ResponseWriter, r *http.Request) {
+			close(entro)
+			<-r.Context().Done()
+			corto <- r.Context().Err()
+		})
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan error, 1)
+	go func() { errc <- Serve(ctx, srv, ln, 100*time.Millisecond) }()
+	go func() {
+		res, err := http.Get("http://" + ln.Addr().String() + "/largo")
+		if err == nil {
+			_ = res.Body.Close()
+		}
+	}()
+	<-entro
+	cancel()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Serve = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve no terminó tras el plazo")
+	}
+	select {
+	case err := <-corto:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("handler: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("el handler no se canceló")
+	}
+}
+
+// El log de acceso registra la ruta, no el path (puede llevar DNI/RUC).
+func TestLogAcceso_SinPathConRuta(t *testing.T) {
+	srv, buf := servidor(t, Config{}, func(r chi.Router) {
+		r.Get("/clientes/dni/{dni}", func(http.ResponseWriter, *http.Request) {})
+	})
+	for _, p := range []string{"/clientes/dni/12345678", "/otro/87654321"} {
+		res, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = res.Body.Close()
+	}
+	var conRuta, sinRuta bool
+	for _, l := range buf.lineas() {
+		if l["msg"] != "http" {
+			continue
+		}
+		if l["route"] == "/clientes/dni/{dni}" {
+			conRuta = l["path"] == nil
+		}
+		if l["route"] == "" {
+			sinRuta = l["path"] == "/otro/87654321"
+		}
+	}
+	if !conRuta || !sinRuta {
+		t.Fatalf("logs: %v", buf.lineas())
+	}
+}

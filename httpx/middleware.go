@@ -109,14 +109,17 @@ func core(cfg Config) func(http.Handler) http.Handler {
 			if esSalud(r) && nivel == slog.LevelInfo {
 				nivel = slog.LevelDebug
 			}
-			log.LogAttrs(ctx, nivel, "http",
-				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
-				slog.String("route", ruta),
+			// Se registra la ruta (patrón), no el path: el path puede llevar
+			// datos personales (DNI, RUC…). Solo sin ruta (404) va el path.
+			attrs := []slog.Attr{slog.String("method", r.Method), slog.String("route", ruta)}
+			if ruta == "" {
+				attrs = append(attrs, slog.String("path", r.URL.Path))
+			}
+			log.LogAttrs(ctx, nivel, "http", append(attrs,
 				slog.Int("status", status),
 				slog.Int("bytes", ww.BytesWritten()),
 				slog.Float64("dur_ms", float64(time.Since(inicio).Microseconds())/1000),
-			)
+			)...)
 		})
 	}
 }

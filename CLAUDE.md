@@ -8,12 +8,24 @@ Módulo Go compartido por los servicios v2.
 
 ## Comandos
 
-- Pendiente (T4): `go test -race ./...`, `go test -run <Nombre> ./<paquete>`, `golangci-lint run`.
+Módulo `github.com/sygns13/sisventas-v2-libs-go`, Go 1.26.
+
+- `go test ./...` — todas las pruebas. Una: `go test -run TestHandlerTimeout ./httpx`.
+- `go vet ./...`, `gofmt -l .`
+- `-race` (en Windows no hay gcc de 64 bits; se corre en contenedor):
+  `docker run --rm -v "<ruta-libs-go>:/src:ro" -v sv-gomodcache:/go/pkg/mod -w /src -e GOFLAGS=-buildvcs=false golang:1.26 go test -race ./...`
+  (en Git Bash anteponer `MSYS_NO_PATHCONV=1`).
+- Lint (contenedor, mismo montaje): `golangci/golangci-lint:latest golangci-lint run ./...`
+- Ejemplo: `go run ./examples/servidor` (`SV_HTTP_ADDR`, `SV_HTTP_HANDLER_TIMEOUT`, `SV_OTEL_ENDPOINT`, `SV_LOG_LEVEL`).
 - `gitleaks detect` — escaneo de secretos.
 
 ## Arquitectura
 
-- Pendiente: núcleo (T4: config, logging, OTel, errores RFC 9457), `datos` (T5: pgx, RLS, migraciones; ADR-005/012), `eventos` (T6: outbox, relay, consumidor idempotente; ADR-015), `auth` (02-identidad T5).
+- `config`: `Load[T](prefix)` lee struct desde entorno (`env`, `default`, `required`); junta faltantes/inválidas en `*config.Error`.
+- `obs`: `Setup(ctx, svc)` (prefijo `SV`): OTel trazas/métricas/logs por OTLP gRPC (`SV_OTEL_ENDPOINT`; vacío = sin exportar), propagador W3C, `slog.Default` JSON a stdout (+ OTLP). `NewHandler` agrega `trace_id`, `span_id`, `request_id`, `tenant_id` del ctx y enmascara claves sensibles. `WithRequestID`/`WithTenantID`.
+- `problem`: RFC 9457 (`application/problem+json`). `NotFound`, `Validation` (422 + `errors`), `Internal` (causa solo al log)… `problem.Write(w, r, err)` para cualquier error.
+- `httpx`: `NewServer(cfg, routes)` sobre chi: `/health/live`, `/health/ready` (`Config.Checks`), otelhttp (span `MÉTODO /ruta`), `X-Request-Id`, deadline por petición (`HandlerTimeout` → 503), recover → 500, log de acceso (499 si el cliente cancela). `Run`/`Serve` con apagado ordenado; `NewClient` propaga `traceparent`. Los handlers deben respetar `r.Context()`.
+- Pendiente: `datos` (T5: pgx, RLS, migraciones; ADR-005/012), `eventos` (T6: outbox, relay, consumidor idempotente; ADR-015), `auth` (02-identidad T5).
 
 ## Reglas de oro
 

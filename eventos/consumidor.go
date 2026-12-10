@@ -128,6 +128,13 @@ func Consume(ctx context.Context, js jetstream.JetStream, spec ConsumerSpec, h H
 		return err
 	}
 	c := &consumidor{js: js, spec: spec, h: h}
+	// Las series sv.eventos.dlq del consumidor nacen en 0: si nacieran con el
+	// primer evento a la DLQ (valor 1), increase() en la alerta daría 0 (R101).
+	// Mismos atributos que en aDLQ.
+	for _, publicado := range []bool{true, false} {
+		mDLQ.Add(ctx, 0, metric.WithAttributes(
+			attribute.String("consumidor", spec.Durable), attribute.Bool("publicado", publicado)))
+	}
 	fallos := 0
 	for ctx.Err() == nil {
 		inicio := time.Now()

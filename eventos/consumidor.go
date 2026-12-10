@@ -130,9 +130,13 @@ func Consume(ctx context.Context, js jetstream.JetStream, spec ConsumerSpec, h H
 	c := &consumidor{js: js, spec: spec, h: h}
 	fallos := 0
 	for ctx.Err() == nil {
+		inicio := time.Now()
 		err := c.ciclo(ctx)
 		if ctx.Err() != nil {
 			break
+		}
+		if time.Since(inicio) > tramoSano {
+			fallos = 0 // una caída aislada tras un buen rato se registra otra vez
 		}
 		fallos++
 		if fallos == 1 || fallos%12 == 0 {
@@ -157,9 +161,12 @@ func (c *consumidor) config() jetstream.ConsumerConfig {
 	return jetstream.ConsumerConfig{
 		Durable:        c.spec.Durable,
 		FilterSubjects: c.spec.Subjects,
-		DeliverPolicy:  jetstream.DeliverAllPolicy,
-		AckPolicy:      jetstream.AckExplicitPolicy,
-		AckWait:        c.spec.AckWait,
+		// Un durable nuevo empieza por lo más antiguo que retiene el stream
+		// (R89): un consumidor desplegado después que su productor no pierde
+		// eventos; la inbox y aggregateversion evitan efectos repetidos.
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+		AckPolicy:     jetstream.AckExplicitPolicy,
+		AckWait:       c.spec.AckWait,
 		// Las esperas entre reintentos las pone procesar con NakWithDelay;
 		// sin BackOff del servidor, que reemplazaría AckWait.
 		MaxDeliver: c.spec.MaxDeliver + entregasExtraDLQ,
@@ -289,7 +296,10 @@ const (
 
 // aDLQ publica el mensaje original en sv.dlq.<Durable> con el motivo y lo
 // termina. Si la DLQ no responde, lo devuelve con espera: en la siguiente
-// entrega (> MaxDeliver) un nuevo fallo vuelve a intentar la DLQ.
+// entrega (> MaxDeliver) un nuevo fallo vuelve a intentar la DLQ. En la
+// última entrega que JetStream permite ya no hay otra: el fallo se cuenta en
+// sv.eventos.dlq (publicado=false) para que salte la alerta, y el mensaje
+// sigue en su stream (stream y secuencia en el log) para recuperarlo.
 func (c *consumidor) aDLQ(ctx context.Context, msg jetstream.Msg, meta *jetstream.MsgMetadata, entrega int, motivo error) {
 	m := nats.NewMsg(SubjectDLQ(c.spec.Durable))
 	m.Data = msg.Data()
@@ -314,13 +324,25 @@ func (c *consumidor) aDLQ(ctx context.Context, msg jetstream.Msg, meta *jetstrea
 	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if _, err := c.js.PublishMsg(pctx, m, jetstream.WithMsgID(id)); err != nil {
-		c.spec.Logger.ErrorContext(ctx, "no se pudo publicar en la DLQ; se reintenta",
-			slog.String("subject", msg.Subject()), slog.Any("error", err))
-		_ = msg.NakWithDelay(c.spec.BackOff[0])
+		if entrega < c.spec.MaxDeliver+entregasExtraDLQ {
+			c.spec.Logger.ErrorContext(ctx, "no se pudo publicar en la DLQ; se reintenta",
+				slog.String("subject", msg.Subject()), slog.Any("error", err))
+			_ = msg.NakWithDelay(c.spec.BackOff[0])
+			return
+		}
+		_ = msg.TermWithReason("dlq fallida")
+		mDLQ.Add(ctx, 1, metric.WithAttributes(
+			attribute.String("consumidor", c.spec.Durable), attribute.Bool("publicado", false)))
+		c.contar(ctx, "dlq_fallida")
+		c.spec.Logger.ErrorContext(ctx, "no se pudo publicar en la DLQ en la última entrega; el evento queda solo en su stream",
+			slog.String("subject", msg.Subject()), slog.String("stream", stream),
+			slog.Uint64("secuencia", seq), slog.Int("entregas", entrega),
+			slog.Any("motivo", motivo), slog.Any("error", err))
 		return
 	}
 	_ = msg.TermWithReason("dlq")
-	mDLQ.Add(ctx, 1, metric.WithAttributes(attribute.String("consumidor", c.spec.Durable)))
+	mDLQ.Add(ctx, 1, metric.WithAttributes(
+		attribute.String("consumidor", c.spec.Durable), attribute.Bool("publicado", true)))
 	c.contar(ctx, "dlq")
 	c.spec.Logger.ErrorContext(ctx, "evento enviado a la DLQ",
 		slog.String("subject", msg.Subject()), slog.String("stream", stream),

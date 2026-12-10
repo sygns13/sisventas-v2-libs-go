@@ -63,7 +63,7 @@ var ErrSobreInvalido = errors.New("eventos: sobre inválido")
 // como el sobre JSON del contrato.
 type Event struct {
 	ID               uuid.UUID       // id: UUIDv7 = Nats-Msg-Id. Vacío: Enqueue lo genera
-	Source           string          // /sisventas/<servicio>. Vacío: /sisventas/<contexto del tipo>
+	Source           string          // /sisventas/<servicio>. Vacío: /sisventas/<contexto del tipo>, que es el servicio productor (un servicio por contexto, eventos.md §2; R91)
 	Type             string          // pe.sisventas.<contexto>.<Evento>.v<N>
 	Subject          uuid.UUID       // id del agregado
 	Time             time.Time       // UTC. Vacío: Enqueue pone la hora actual
@@ -276,8 +276,11 @@ func Enqueue(ctx context.Context, tx pgx.Tx, e Event) error {
 	if err != nil {
 		return fmt.Errorf("eventos: serializar sobre: %w", err)
 	}
+	// creado_en = clock_timestamp() (hora del INSERT), no now() (inicio de la
+	// transacción): sv.outbox.latencia no suma lo que dura el cambio de negocio.
 	_, err = tx.Exec(ctx,
-		`INSERT INTO outbox (id, tenant_id, subject, tipo, payload, trace_context) VALUES ($1, $2, $3, $4, $5, $6)`,
+		`INSERT INTO outbox (id, tenant_id, subject, tipo, payload, trace_context, creado_en)
+		 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())`,
 		e.ID, tid, subj, e.Type, json.RawMessage(payload), e.TraceParent)
 	if err != nil {
 		span.RecordError(err)

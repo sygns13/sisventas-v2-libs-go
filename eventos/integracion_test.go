@@ -410,35 +410,61 @@ func TestConsumidor_DLQ(t *testing.T) {
 			if n := e.escalar(t, e.app, "SELECT count(*) FROM inbox"); n != 0 {
 				t.Fatalf("inbox con %d filas: el fallo debió deshacerse", n)
 			}
-			if n := contador(t, "sv.eventos.dlq", "consumidor", durable); n != 1 {
+			if n := contador(t, "sv.eventos.dlq", attribute.String("consumidor", durable), attribute.Bool("publicado", true)); n != 1 {
 				t.Fatalf("métrica sv.eventos.dlq = %d", n)
 			}
 		})
 	}
 }
 
-// contador suma los puntos de un contador int64 con el atributo dado.
-func contador(t *testing.T, nombre, clave, valor string) int64 {
+// metrica devuelve los datos de la métrica nombre (nil si no hay).
+func metrica(t *testing.T, nombre string) metricdata.Aggregation {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
 	if err := lector.Collect(context.Background(), &rm); err != nil {
 		t.Fatal(err)
 	}
-	var total int64
 	for _, sm := range rm.ScopeMetrics {
 		for _, m := range sm.Metrics {
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if m.Name != nombre || !ok {
-				continue
-			}
-			for _, p := range sum.DataPoints {
-				if v, ok := p.Attributes.Value(attribute.Key(clave)); ok && v.AsString() == valor {
-					total += p.Value
-				}
+			if m.Name == nombre {
+				return m.Data
 			}
 		}
 	}
+	return nil
+}
+
+// contador suma los puntos de un contador int64 que tengan los atributos dados.
+func contador(t *testing.T, nombre string, attrs ...attribute.KeyValue) int64 {
+	t.Helper()
+	sum, _ := metrica(t, nombre).(metricdata.Sum[int64])
+	var total int64
+	for _, p := range sum.DataPoints {
+		todos := true
+		for _, a := range attrs {
+			if v, ok := p.Attributes.Value(a.Key); !ok || v != a.Value {
+				todos = false
+			}
+		}
+		if todos {
+			total += p.Value
+		}
+	}
 	return total
+}
+
+// histograma devuelve los límites y la cuenta acumulada por bucket de un
+// histograma float64 sin atributos (nil si aún no tiene datos).
+func histograma(t *testing.T, nombre string) (limites []float64, cuentas []uint64) {
+	t.Helper()
+	h, ok := metrica(t, nombre).(metricdata.Histogram[float64])
+	if !ok || len(h.DataPoints) == 0 {
+		return nil, nil
+	}
+	if len(h.DataPoints) != 1 {
+		t.Fatalf("histograma %s con %d puntos", nombre, len(h.DataPoints))
+	}
+	return h.DataPoints[0].Bounds, h.DataPoints[0].BucketCounts
 }
 
 // H-PLT-04: el mismo id recibido dos veces aplica el efecto una sola vez; el
@@ -472,7 +498,7 @@ func TestConsumidor_IdempotenteYTenant(t *testing.T) {
 		}
 	}
 	esperar(t, 30*time.Second, "dos entregas procesadas", func() bool {
-		return contador(t, "sv.eventos.procesados", "consumidor", "idem-"+e.contexto) == 2
+		return contador(t, "sv.eventos.procesados", attribute.String("consumidor", "idem-"+e.contexto)) == 2
 	})
 	if b, _ := e.efectos(t, ctxB); b != 1 || vistos.Load() != 1 {
 		t.Fatalf("efectos en B: %d, handler: %d", b, vistos.Load())
@@ -556,6 +582,9 @@ func TestOutbox_LatenciaP95(t *testing.T) {
 		})
 	})
 
+	// Las demás pruebas también registran latencias: se mide la diferencia.
+	_, antes := histograma(t, "sv.outbox.latencia")
+
 	const n = 200
 	confirmado := make(map[uuid.UUID]time.Time, n)
 	for range n {
@@ -579,6 +608,119 @@ func TestOutbox_LatenciaP95(t *testing.T) {
 	}
 	if p95 >= 100*time.Millisecond {
 		t.Logf("aviso: p95 %s ≥ 100 ms (meta PLT-NF3 con LISTEN/NOTIFY)", p95)
+	}
+
+	// La métrica sv.outbox.latencia permite ver el mismo p95 < 1 s: tiene
+	// buckets por debajo de 1 s (en segundos) y el 95 % cae en ellos.
+	limites, despues := histograma(t, "sv.outbox.latencia")
+	hastaUno := slices.Index(limites, 1)
+	if hastaUno < 3 {
+		t.Fatalf("buckets de sv.outbox.latencia sin detalle bajo 1 s: %v", limites)
+	}
+	var total, bajoUno uint64
+	for i := range despues {
+		d := despues[i]
+		if i < len(antes) {
+			d -= antes[i]
+		}
+		total += d
+		if i <= hastaUno {
+			bajoUno += d
+		}
+	}
+	if total < n || bajoUno*100 < total*95 {
+		t.Fatalf("sv.outbox.latencia: %d de %d publicaciones ≤ 1 s (límites %v)", bajoUno, total, limites)
+	}
+}
+
+// Un subject que ningún stream captura no frena a los demás, aunque sus
+// eventos sean los más antiguos y llenen el lote; cuando aparece su stream,
+// se publican.
+func TestRelay_SubjectSinStream(t *testing.T) {
+	srv := testkit.NATS(t)
+	_, js := srv.Conectar(t)
+	e := nuevoEntorno(t, js)
+	huerfano := e.contexto + "-huerfano" // sv.<ctx>-huerfano.> no lo captura sv.<ctx>.>
+	tipoHuerfano := "pe.sisventas." + huerfano + ".Prueba.v1"
+
+	err := datos.InTenantTx(ctxA, e.app, func(tx pgx.Tx) error {
+		for range 120 {
+			ev, err := eventos.Nuevo(tipoHuerfano, uuid.Must(uuid.NewV7()), 1, map[string]string{})
+			if err != nil {
+				return err
+			}
+			if err := eventos.Enqueue(ctxA, tx, ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.encolar(t, ctxA, 10)
+	antes := contador(t, "sv.outbox.errores", attribute.String("motivo", "sin_stream"))
+
+	correr(t, func(ctx context.Context) error {
+		return eventos.RunRelay(ctx, e.relay, js, eventos.RelayOpts{Lote: 50, ReintentoSinStream: 500 * time.Millisecond})
+	})
+	// El stream recibe los 10 antes del COMMIT que los marca: se esperan ambos.
+	esperar(t, 30*time.Second, "10 publicados con 120 sin stream delante", func() bool {
+		return mensajesEnStream(t, js, e.stream) == 10 && e.pendientes(t) == 120
+	})
+	if contador(t, "sv.outbox.errores", attribute.String("motivo", "sin_stream")) <= antes {
+		t.Fatal("sv.outbox.errores{motivo=sin_stream} no aumentó")
+	}
+
+	testkit.CrearStreams(t, js, huerfano)
+	esperar(t, 30*time.Second, "los 120 tras crear su stream", func() bool { return e.pendientes(t) == 0 })
+	if n := mensajesEnStream(t, js, strings.ToUpper(huerfano)); n != 120 {
+		t.Fatalf("stream %s: %d mensajes", strings.ToUpper(huerfano), n)
+	}
+}
+
+// Si la DLQ no acepta el mensaje en ninguna entrega, en la última que permite
+// JetStream el fallo se cuenta en sv.eventos.dlq{publicado=false} (alerta).
+func TestConsumidor_DLQNoDisponible(t *testing.T) {
+	testkit.Postgres(t) // salta con -short antes de levantar NATS
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	srv, err := testkit.IniciarNATS(ctx) // propio: se le borra el stream DLQ
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Terminar(context.Background()) })
+	_, js := srv.Conectar(t)
+	e := nuevoEntorno(t, js)
+	if err := js.DeleteStream(ctx, "DLQ"); err != nil {
+		t.Fatal(err)
+	}
+
+	durable := "sin-dlq-" + e.contexto
+	var llamadas atomic.Int32
+	spec := e.spec(durable)
+	spec.MaxDeliver = 2
+	spec.BackOff = []time.Duration{50 * time.Millisecond}
+	correr(t, func(ctx context.Context) error {
+		return eventos.Consume(ctx, js, spec, func(context.Context, pgx.Tx, eventos.Event) error {
+			llamadas.Add(1)
+			return errors.New("falla de prueba")
+		})
+	})
+	e.encolar(t, ctxA, 1)
+	correr(t, func(ctx context.Context) error { return eventos.RunRelay(ctx, e.relay, js, eventos.RelayOpts{}) })
+
+	perdido := func() int64 {
+		return contador(t, "sv.eventos.dlq", attribute.String("consumidor", durable), attribute.Bool("publicado", false))
+	}
+	esperar(t, time.Minute, "dlq fallida contada", func() bool { return perdido() == 1 })
+	time.Sleep(500 * time.Millisecond) // JetStream no debe volver a entregarlo
+	if n := llamadas.Load(); n != 5 {  // MaxDeliver 2 + 3 entregas extra
+		t.Fatalf("handler llamado %d veces, se esperaban 5", n)
+	}
+	if perdido() != 1 || contador(t, "sv.eventos.procesados", attribute.String("consumidor", durable),
+		attribute.String("resultado", "dlq_fallida")) != 1 {
+		t.Fatal("métricas de la DLQ fallida")
 	}
 }
 

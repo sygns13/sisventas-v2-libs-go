@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -210,6 +211,52 @@ func TestRolApp_SinDDL(t *testing.T) {
 	}
 }
 
+// ADR-005 regla 6 en las tablas de plataforma: el tenant B no ve ni modifica
+// las filas de inbox e idempotencia del tenant A, ni escribe a su nombre.
+func TestRLS_AislamientoTablasPlataforma(t *testing.T) {
+	_, app := preparar(t)
+	evento := uuid.Must(uuid.NewV7())
+	for _, c := range []struct{ sql string }{
+		{"INSERT INTO inbox (tenant_id, consumidor, event_id) VALUES ($1, 'c', '" + evento.String() + "')"},
+		{"INSERT INTO idempotencia (tenant_id, clave, hash_req, respuesta, estado) VALUES ($1, 'k', '\\x00', '{}', 1)"},
+	} {
+		if _, err := enTenant(ctxA, app, c.sql, testkit.TenantA); err != nil {
+			t.Fatalf("A: %s: %v", c.sql, err)
+		}
+	}
+
+	for _, tabla := range []string{"inbox", "idempotencia"} {
+		if n := contar(t, ctxB, app, tabla); n != 0 {
+			t.Fatalf("B ve %d filas de A en %s", n, tabla)
+		}
+	}
+	for _, sql := range []string{
+		"SELECT 1 FROM inbox WHERE consumidor = 'c'",
+		"UPDATE inbox SET procesado_en = now()",
+		"DELETE FROM inbox",
+		"SELECT 1 FROM idempotencia WHERE clave = 'k'",
+		"UPDATE idempotencia SET estado = 2",
+		"DELETE FROM idempotencia",
+	} {
+		n, err := enTenant(ctxB, app, sql)
+		if err != nil || n != 0 {
+			t.Fatalf("B: %s → filas=%d err=%v", sql, n, err)
+		}
+	}
+	_, err := enTenant(ctxB, app, "INSERT INTO inbox (tenant_id, consumidor, event_id) VALUES ($1, 'c', $2)", testkit.TenantA, uuid.Must(uuid.NewV7()))
+	sinPrivilegio(t, err, "B escribe inbox de A")
+	_, err = enTenant(ctxB, app, "INSERT INTO idempotencia (tenant_id, clave, hash_req, respuesta, estado) VALUES ($1, 'k2', '\\x00', '{}', 1)", testkit.TenantA)
+	sinPrivilegio(t, err, "B escribe idempotencia de A")
+
+	var estado int
+	err = datos.InTenantTx(ctxA, app, func(tx pgx.Tx) error {
+		return tx.QueryRow(ctxA, "SELECT estado FROM idempotencia WHERE clave = 'k'").Scan(&estado)
+	})
+	if err != nil || estado != 1 || contar(t, ctxA, app, "inbox") != 1 || contar(t, ctxA, app, "idempotencia") != 1 {
+		t.Fatalf("los datos de A cambiaron: estado=%d err=%v", estado, err)
+	}
+}
+
 // El relay (BYPASSRLS) ve y marca el outbox de todos los tenants y nada más.
 func TestRolRelay_SoloOutbox(t *testing.T) {
 	bd, app := preparar(t)
@@ -322,6 +369,55 @@ func TestMigrate(t *testing.T) {
 	}
 }
 
+// Varias réplicas que arrancan a la vez migran la misma database sin errores.
+func TestMigrate_Concurrente(t *testing.T) {
+	pg := testkit.Postgres(t)
+	for range 10 {
+		bd := pg.BD(t)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		var wg sync.WaitGroup
+		errs := make(chan error, 6)
+		for range 6 {
+			wg.Go(func() { errs <- datos.Migrate(ctx, bd.Owner, migServicio) })
+		}
+		wg.Wait()
+		cancel()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("%s: %v", bd.Nombre, err)
+			}
+		}
+	}
+}
+
+// ADR-007: Migrate respeta ctx mientras espera el candado de otra réplica.
+func TestMigrate_EsperaCandadoConDeadline(t *testing.T) {
+	bd := testkit.Postgres(t).BD(t)
+	otra := testkit.Pool(t, bd.Owner)
+	conn, err := otra.Acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(context.Background(), "SELECT pg_advisory_lock($1)", datos.CandadoMigrate); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	inicio := time.Now()
+	err = datos.Migrate(ctx, bd.Owner, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(inicio) > 3*time.Second {
+		t.Fatalf("err=%v dur=%s", err, time.Since(inicio))
+	}
+
+	if _, err := conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", datos.CandadoMigrate); err != nil {
+		t.Fatal(err)
+	}
+	bd.Migrar(t, migServicio) // liberado el candado, migra
+}
+
 func TestOpen(t *testing.T) {
 	_, app := preparar(t)
 	ctx := context.Background()
@@ -341,8 +437,22 @@ func TestOpen(t *testing.T) {
 	ctxSpan, padre := otel.Tracer("prueba").Start(ctxA, "peticion")
 	insertar(t, ctxSpan, app, dni)
 	padre.End()
-	if len(spans.Ended()) < 3 { // peticion + begin/set_config/insert/commit
-		t.Fatalf("spans de BD: %d", len(spans.Ended()))
+	hijos := map[string]bool{}
+	for _, s := range spans.Ended() {
+		if s.Name() == "peticion" {
+			continue
+		}
+		if s.SpanContext().TraceID() != padre.SpanContext().TraceID() {
+			t.Fatalf("span %q fuera de la traza de la petición", s.Name())
+		}
+		if s.Parent().SpanID() == padre.SpanContext().SpanID() {
+			hijos[s.Name()] = true
+		}
+	}
+	for _, n := range []string{"BEGIN", "SELECT", "INSERT", "COMMIT"} { // SELECT = set_config
+		if !hijos[n] {
+			t.Fatalf("falta el span hijo %q; hijos: %v", n, hijos)
+		}
 	}
 	for _, s := range spans.Ended() {
 		for _, a := range s.Attributes() {

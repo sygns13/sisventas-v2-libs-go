@@ -21,6 +21,10 @@ const Esquema = "plataforma"
 const (
 	tablaPlataforma = Esquema + ".goose_plataforma"
 	tablaServicio   = Esquema + ".goose_db_version"
+
+	// candadoMigrate: clave del advisory lock de Migrate (por database).
+	// Distinta de la del locker de goose, que se conserva dentro.
+	candadoMigrate int64 = 0x5356_4D49_4752_4154 // "SVMIGRAT"
 )
 
 //go:embed migraciones/*.sql
@@ -34,7 +38,9 @@ var migracionesPlataforma embed.FS
 //     fs.Sub de un embed.FS), con historial en plataforma.goose_db_version.
 //
 // fsys nil aplica solo las de plataforma. Un candado de sesión (advisory
-// lock) evita que dos réplicas migren a la vez. Respeta ctx.
+// lock, candadoMigrate) cubre todo el proceso, incluida la creación del
+// esquema: dos réplicas que arrancan a la vez migran una tras otra. Respeta
+// ctx, también mientras espera el candado.
 func Migrate(ctx context.Context, dsn string, fsys fs.FS) error {
 	cc, err := pgx.ParseConfig(dsn)
 	if err != nil {
@@ -44,7 +50,22 @@ func Migrate(ctx context.Context, dsn string, fsys fs.FS) error {
 	db := stdlib.OpenDB(*cc)
 	defer func() { _ = db.Close() }()
 
-	if _, err := db.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+Esquema); err != nil {
+	// Conexión propia para el candado: es de sesión y se libera al cerrarla.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("datos: conectar: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", candadoMigrate); err != nil {
+		return fmt.Errorf("datos: candado de migración: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock($1)", candadoMigrate)
+	}()
+
+	// CREATE SCHEMA IF NOT EXISTS no es seguro en concurrencia (23505 en
+	// pg_namespace): por eso va bajo el candado.
+	if _, err := conn.ExecContext(ctx, "CREATE SCHEMA IF NOT EXISTS "+Esquema); err != nil {
 		return fmt.Errorf("datos: crear esquema %s: %w", Esquema, err)
 	}
 	plat, err := fs.Sub(migracionesPlataforma, "migraciones")

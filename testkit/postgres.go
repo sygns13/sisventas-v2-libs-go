@@ -1,6 +1,6 @@
 // Package testkit da apoyo a las pruebas de integración de los servicios:
 // PostgreSQL en Testcontainers con los roles de la plataforma y dos tenants
-// sintéticos. (NATS se agrega en 01 T6; tokens de prueba en 02 T5.)
+// sintéticos, y NATS con JetStream (nats.go). Tokens de prueba: 02 T5.
 package testkit
 
 import (

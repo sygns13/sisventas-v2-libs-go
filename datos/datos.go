@@ -4,7 +4,7 @@
 //
 // Roles (plataforma/postgres/init/10-databases.sh): el pool de la aplicación
 // usa <svc>_app (sin DDL, sin BYPASSRLS); Migrate usa <svc>_owner; el relay
-// del outbox usa <svc>_relay (BYPASSRLS, solo outbox).
+// del outbox usa <svc>_relay (BYPASSRLS; outbox y limpieza de idempotencia).
 package datos
 
 import (

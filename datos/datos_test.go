@@ -257,8 +257,9 @@ func TestRLS_AislamientoTablasPlataforma(t *testing.T) {
 	}
 }
 
-// El relay (BYPASSRLS) ve y marca el outbox de todos los tenants y nada más.
-func TestRolRelay_SoloOutbox(t *testing.T) {
+// El relay (BYPASSRLS) ve, marca y limpia el outbox de todos los tenants;
+// de idempotencia solo ve clave y fecha (para la limpieza, R84).
+func TestRolRelay_Privilegios(t *testing.T) {
 	bd, app := preparar(t)
 	for _, ctx := range []context.Context{ctxA, ctxB} {
 		tid, _ := tenant.From(ctx)
@@ -274,14 +275,29 @@ func TestRolRelay_SoloOutbox(t *testing.T) {
 	}
 	for _, sql := range []string{
 		"SELECT count(*) FROM productos",
-		"SELECT count(*) FROM idempotencia",
+		"SELECT respuesta FROM idempotencia",
+		"SELECT hash_req FROM idempotencia",
+		"UPDATE idempotencia SET estado = 1",
+		"INSERT INTO idempotencia (tenant_id, clave, hash_req, respuesta, estado) VALUES (gen_random_uuid(), 'k', '\\x00', '{}', 0)",
 		"SELECT count(*) FROM inbox",
-		"DELETE FROM outbox",
+		"DELETE FROM inbox",
 		"INSERT INTO outbox (id, tenant_id, subject, tipo, payload) VALUES (gen_random_uuid(), gen_random_uuid(), 's', 't', '{}')",
 		"ALTER TABLE outbox ADD COLUMN x int",
 	} {
 		_, err := relay.Exec(ctx, sql)
 		sinPrivilegio(t, err, "relay: "+sql)
+	}
+	if _, err := enTenant(ctxA, app, "INSERT INTO idempotencia (tenant_id, clave, hash_req, respuesta, estado) VALUES ($1, 'k', '\\x00', '{}', 0)", testkit.TenantA); err != nil {
+		t.Fatal(err)
+	}
+	for sql, want := range map[string]int64{
+		"DELETE FROM idempotencia WHERE creado_en <= now()": 1,
+		"DELETE FROM outbox WHERE publicado_en IS NOT NULL": 2,
+	} {
+		tag, err := relay.Exec(ctx, sql)
+		if err != nil || tag.RowsAffected() != want {
+			t.Fatalf("relay: %s → %d (err %v)", sql, tag.RowsAffected(), err)
+		}
 	}
 }
 
@@ -357,7 +373,7 @@ func TestMigrate(t *testing.T) {
 
 	owner := testkit.Pool(t, bd.Owner)
 	ctx := context.Background()
-	for tabla, want := range map[string]int64{"plataforma.goose_plataforma": 1, "plataforma.goose_db_version": 1} {
+	for tabla, want := range map[string]int64{"plataforma.goose_plataforma": 2, "plataforma.goose_db_version": 1} {
 		var v int64
 		if err := owner.QueryRow(ctx, "SELECT max(version_id) FROM "+tabla).Scan(&v); err != nil || v != want {
 			t.Fatalf("%s: versión %d (err %v)", tabla, v, err)

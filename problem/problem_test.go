@@ -1,9 +1,11 @@
 package problem
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -74,6 +76,29 @@ func TestWrite_ErrorGenericoNoFiltraDetalle(t *testing.T) {
 	cause := errors.New("x")
 	if p := From(cause); p.Status != 500 || !errors.Is(p, cause) {
 		t.Fatalf("From: %+v", p)
+	}
+}
+
+// P-PLT-08: Write registra los 500; Render escribe lo mismo sin registrar.
+func TestRender_NoRegistra(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	ww, wr := httptest.NewRecorder(), httptest.NewRecorder()
+	Write(ww, r, Internal(errors.New("causa")))
+	if n := strings.Count(buf.String(), "error de servidor"); n != 1 {
+		t.Fatalf("Write registró %d veces", n)
+	}
+	buf.Reset()
+	Render(wr, r, Internal(errors.New("causa")))
+	if buf.Len() != 0 {
+		t.Fatalf("Render registró: %s", buf.String())
+	}
+	if wr.Code != 500 || wr.Body.String() != ww.Body.String() || wr.Header().Get("Content-Type") != ContentType {
+		t.Fatalf("Render difiere de Write: %d %s", wr.Code, wr.Body.String())
 	}
 }
 

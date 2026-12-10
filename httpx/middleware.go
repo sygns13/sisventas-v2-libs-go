@@ -70,7 +70,8 @@ func core(cfg Config) func(http.Handler) http.Handler {
 					span.RecordError(err)
 					span.SetStatus(codes.Error, "panic")
 					if ww.Status() == 0 {
-						problem.Write(ww, r, problem.Internal(err))
+						// Ya registrado arriba con el stack (P-PLT-08).
+						problem.Render(ww, r, problem.Internal(err))
 					}
 				}()
 				next.ServeHTTP(ww, r)

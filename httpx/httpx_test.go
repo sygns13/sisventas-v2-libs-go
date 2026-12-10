@@ -124,6 +124,10 @@ func TestRecover_500RFC9457(t *testing.T) {
 	srv, buf := servidor(t, Config{}, func(r chi.Router) {
 		r.Get("/boom", func(http.ResponseWriter, *http.Request) { panic("secreto interno") })
 	})
+	// problem.Write registra en slog.Default: se captura en el mismo buffer.
+	prev := slog.Default()
+	slog.SetDefault(obs.NewJSONLogger(buf, slog.LevelDebug))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 	res, _ := http.Get(srv.URL + "/boom")
 	if res.StatusCode != 500 {
 		t.Fatalf("status = %d", res.StatusCode)
@@ -133,12 +137,18 @@ func TestRecover_500RFC9457(t *testing.T) {
 	if strings.Contains(p.Detail, "secreto") || p.Extensions["request_id"] != rid || p.Instance != "/boom" {
 		t.Fatalf("problema: %+v", p)
 	}
-	var vioPanic, vioAcceso bool
+	var vioAcceso bool
+	errores := 0 // P-PLT-08: el pánico se registra una sola vez (sin contar el log de acceso)
 	for _, l := range buf.lineas() {
-		vioPanic = vioPanic || l["msg"] == "panic en handler"
+		if l["level"] == "ERROR" && l["msg"] != "http" {
+			errores++
+			if l["msg"] != "panic en handler" {
+				t.Fatalf("log de error inesperado: %v", l)
+			}
+		}
 		vioAcceso = vioAcceso || (l["msg"] == "http" && l["status"] == float64(500))
 	}
-	if !vioPanic || !vioAcceso {
+	if errores != 1 || !vioAcceso {
 		t.Fatalf("logs: %v", buf.lineas())
 	}
 }

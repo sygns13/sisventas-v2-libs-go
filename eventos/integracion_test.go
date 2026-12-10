@@ -417,6 +417,41 @@ func TestConsumidor_DLQ(t *testing.T) {
 	}
 }
 
+// R101: las series sv.eventos.dlq del consumidor (publicado=true y false)
+// existen en 0 antes del primer evento a la DLQ: la alerta usa increase().
+func TestConsumidor_DLQNaceEnCero(t *testing.T) {
+	_, js := testkit.NATS(t).Conectar(t)
+	e := nuevoEntorno(t, js)
+	durable := "dlq-cero-" + e.contexto
+	correr(t, func(ctx context.Context) error {
+		return eventos.Consume(ctx, js, e.spec(durable), func(context.Context, pgx.Tx, eventos.Event) error { return nil })
+	})
+	cons := attribute.String("consumidor", durable)
+	limite := time.Now().Add(10 * time.Second)
+	for {
+		sum, _ := metrica(t, "sv.eventos.dlq").(metricdata.Sum[int64])
+		vistos := map[bool]int64{}
+		for _, p := range sum.DataPoints {
+			if v, ok := p.Attributes.Value(cons.Key); !ok || v != cons.Value {
+				continue
+			}
+			if pub, ok := p.Attributes.Value("publicado"); ok {
+				vistos[pub.AsBool()] = p.Value
+			}
+		}
+		if len(vistos) == 2 {
+			if vistos[true] != 0 || vistos[false] != 0 {
+				t.Fatalf("sv.eventos.dlq = %v, se esperaba 0 en ambas series", vistos)
+			}
+			return
+		}
+		if time.Now().After(limite) {
+			t.Fatalf("series sv.eventos.dlq del consumidor: %v; se esperaban publicado=true y false", vistos)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // metrica devuelve los datos de la métrica nombre (nil si no hay).
 func metrica(t *testing.T, nombre string) metricdata.Aggregation {
 	t.Helper()

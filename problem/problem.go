@@ -149,22 +149,36 @@ func From(err error) *Problem {
 // Write escribe err como application/problem+json. Agrega instance (ruta) y
 // request_id. Los 500 se registran con su causa.
 func Write(w http.ResponseWriter, r *http.Request, err error) {
+	p := preparar(r, err)
+	if p.Status == http.StatusInternalServerError {
+		slog.ErrorContext(r.Context(), "error de servidor", "status", p.Status, "error", p)
+	}
+	enviar(w, p)
+}
+
+// Render es Write sin registrar el error: para quien ya lo registró (p. ej.
+// el recover de httpx, que lo registra con el stack).
+func Render(w http.ResponseWriter, r *http.Request, err error) {
+	enviar(w, preparar(r, err))
+}
+
+func preparar(r *http.Request, err error) *Problem {
 	p := From(err)
 	if p.Status < 100 || p.Status > 599 {
 		p = Internal(err)
 	}
-	ctx := r.Context()
 	if p.Instance == "" {
 		c := *p
 		c.Instance = r.URL.Path
 		p = &c
 	}
-	if id := obs.RequestID(ctx); id != "" {
+	if id := obs.RequestID(r.Context()); id != "" {
 		p = p.With("request_id", id)
 	}
-	if p.Status == http.StatusInternalServerError {
-		slog.ErrorContext(ctx, "error de servidor", "status", p.Status, "error", p)
-	}
+	return p
+}
+
+func enviar(w http.ResponseWriter, p *Problem) {
 	w.Header().Set("Content-Type", ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(p.Status)

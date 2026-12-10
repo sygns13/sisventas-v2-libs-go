@@ -79,11 +79,17 @@ var (
 	mPublicados, _ = medidor.Int64Counter("sv.outbox.publicados",
 		metric.WithDescription("Eventos del outbox publicados en NATS (duplicado: JetStream ya lo tenía)"))
 	mErroresRelay, _ = medidor.Int64Counter("sv.outbox.errores",
-		metric.WithDescription("Lotes del relay que fallaron (NATS o BD no disponibles)"))
+		metric.WithDescription("Fallos del relay por motivo: lote (NATS o BD no disponibles) o sin_stream (ningún stream captura el subject)"))
+	// Buckets en segundos: los de OTel por defecto (0, 5, 10… pensados para
+	// ms) dejarían todo lo menor de 5 s en un bucket y no se vería el p95 < 1 s.
 	mLatencia, _ = medidor.Float64Histogram("sv.outbox.latencia", metric.WithUnit("s"),
-		metric.WithDescription("Desde el INSERT en outbox hasta el PubAck de JetStream"))
+		metric.WithDescription("Desde el INSERT en outbox hasta el PubAck de JetStream"),
+		metric.WithExplicitBucketBoundaries(bucketsLatencia...))
 	mProcesados, _ = medidor.Int64Counter("sv.eventos.procesados",
-		metric.WithDescription("Mensajes procesados por consumidor y resultado (ok, duplicado, reintento, dlq)"))
+		metric.WithDescription("Mensajes procesados por consumidor y resultado (ok, duplicado, reintento, dlq, dlq_fallida)"))
 	mDLQ, _ = medidor.Int64Counter("sv.eventos.dlq",
-		metric.WithDescription("Eventos enviados a la DLQ (alerta)"))
+		metric.WithDescription("Eventos que agotaron sus intentos, por consumidor; publicado=false: no se pudo publicar en la DLQ y JetStream no lo volverá a entregar (alerta)"))
 )
+
+// bucketsLatencia de sv.outbox.latencia, en segundos.
+var bucketsLatencia = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300}

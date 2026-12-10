@@ -1,6 +1,7 @@
 package idem_test
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -69,6 +70,13 @@ func nuevaApp(t *testing.T, cfg httpx.Config) *app {
 			r.Post("/panico", func(http.ResponseWriter, *http.Request) {
 				a.ejecuciones.Add(1)
 				panic("boom")
+			})
+			r.Post("/grande", func(w http.ResponseWriter, r *http.Request) {
+				n := a.ejecuciones.Add(1)
+				w.Header().Set("Location", "/api/x/grandes/"+strconv.Itoa(int(n)))
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write(bytes.Repeat([]byte("x"), 1<<20+1)) // > MaxRespuesta por defecto
 			})
 			r.Post("/lento", func(w http.ResponseWriter, r *http.Request) {
 				a.ejecuciones.Add(1)
@@ -146,6 +154,40 @@ func TestIdem_RepiteLaRespuesta(t *testing.T) {
 	c1, c2 := a.post(t, "/api/x/conflicto", k2, "", tA), a.post(t, "/api/x/conflicto", k2, "", tA)
 	if c1.estado != http.StatusConflict || c2.estado != http.StatusConflict || c2.cab.Get(idem.CabeceraRepetida) != "true" || a.ejecuciones.Load() != 2 {
 		t.Fatalf("4xx: %d, %d, ejecuciones %d", c1.estado, c2.estado, a.ejecuciones.Load())
+	}
+}
+
+// R88: una respuesta mayor que MaxRespuesta se guarda sin cuerpo; el
+// reintento no vuelve a ejecutar el comando.
+func TestIdem_RespuestaGrande(t *testing.T) {
+	a := nuevaApp(t, httpx.Config{})
+	k := clave()
+	r1 := a.post(t, "/api/x/grande", k, "", tA)
+	r2 := a.post(t, "/api/x/grande", k, "", tA)
+	if r1.estado != http.StatusCreated || len(r1.cuerpo) != 1<<20+1 {
+		t.Fatalf("1ª: %d, %d bytes", r1.estado, len(r1.cuerpo))
+	}
+	if r2.estado != http.StatusCreated || r2.cuerpo != "" || r2.cab.Get(idem.CabeceraRepetida) != "true" ||
+		r2.cab.Get("Location") != r1.cab.Get("Location") || r2.cab.Get("Content-Type") != "" {
+		t.Fatalf("2ª: %d, %d bytes, %v", r2.estado, len(r2.cuerpo), r2.cab)
+	}
+	if n := a.ejecuciones.Load(); n != 1 {
+		t.Fatalf("el comando se ejecutó %d veces", n)
+	}
+}
+
+// Un cuerpo de petición mayor que MaxCuerpo → 413, sin reservar la clave.
+func TestIdem_CuerpoGrande(t *testing.T) {
+	a := nuevaApp(t, httpx.Config{})
+	k := clave()
+	if r := a.post(t, "/api/x/cosas", k, strings.Repeat("x", 1<<20+1), tA); r.estado != http.StatusRequestEntityTooLarge {
+		t.Fatalf("cuerpo grande: %d %s", r.estado, r.cuerpo)
+	}
+	if r := a.post(t, "/api/x/cosas", k, "{}", tA); r.estado != http.StatusCreated || r.cab.Get(idem.CabeceraRepetida) != "" {
+		t.Fatalf("misma clave tras 413: %d %v", r.estado, r.cab)
+	}
+	if n := a.ejecuciones.Load(); n != 1 {
+		t.Fatalf("ejecuciones: %d", n)
 	}
 }
 

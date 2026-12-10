@@ -8,9 +8,14 @@
 //   - la clave ya se usó con otra petición (método, ruta o cuerpo) → 422;
 //   - la petición original sigue en curso → 409;
 //   - respuesta < 500 → se guarda (estado = código HTTP) y se repite con la
-//     cabecera Idempotent-Replayed: true;
+//     cabecera Idempotent-Replayed: true; si el cuerpo pasa de MaxRespuesta
+//     se guarda sin cuerpo (estado y cabeceras, sin Content-Type; R88);
 //   - 5xx, pánico o petición cancelada sin respuesta → se borra la reserva y
 //     un reintento vuelve a ejecutar.
+//
+// La huella de la petición es SHA-256(método, ruta con query, cuerpo): una
+// query distinta es otra petición (R90). La clave vence a las 24 h (TTL); el
+// relay de eventos borra las vencidas (R84).
 //
 // La reserva y la respuesta van en transacciones aparte del efecto: si el
 // proceso cae entre el COMMIT del comando y el guardado de la respuesta, la
@@ -45,6 +50,10 @@ const (
 	// CabeceraRepetida marca una respuesta repetida desde lo guardado.
 	CabeceraRepetida = "Idempotent-Replayed"
 
+	// TTL es la vigencia de una clave (R83). La misma constante fija qué
+	// claves borra el relay de eventos (R84).
+	TTL = 24 * time.Hour
+
 	enCurso       = 0
 	maxLargoClave = 255
 )
@@ -54,16 +63,12 @@ var cabecerasGuardadas = []string{"Content-Type", "Content-Location", "Location"
 
 // Opciones del middleware. Los valores cero toman el default.
 type Opciones struct {
-	TTL          time.Duration // vigencia de una clave (24 h); el relay borra las vencidas
-	MaxCuerpo    int64         // cuerpo de petición máximo (1 MiB) → 413
-	MaxRespuesta int           // respuesta máxima que se guarda (1 MiB); si es mayor no se guarda
-	Logger       *slog.Logger  // nil = slog.Default()
+	MaxCuerpo    int64        // cuerpo de petición máximo (1 MiB) → 413
+	MaxRespuesta int          // cuerpo de respuesta máximo que se guarda (1 MiB); si es mayor se guarda sin cuerpo
+	Logger       *slog.Logger // nil = slog.Default()
 }
 
 func (o Opciones) conDefaults() Opciones {
-	if o.TTL <= 0 {
-		o.TTL = 24 * time.Hour
-	}
 	if o.MaxCuerpo <= 0 {
 		o.MaxCuerpo = 1 << 20
 	}
@@ -180,7 +185,7 @@ func (g *guardia) reservar(ctx context.Context, hash []byte) (*guardada, error) 
 			ON CONFLICT (tenant_id, clave) DO UPDATE
 			   SET hash_req = EXCLUDED.hash_req, respuesta = '{}', estado = 0, creado_en = now()
 			 WHERE i.creado_en < $4
-			RETURNING true`, tid, g.clave, hash, time.Now().Add(-g.opt.TTL)).Scan(&nueva)
+			RETURNING true`, tid, g.clave, hash, time.Now().Add(-TTL)).Scan(&nueva)
 		if err == nil {
 			return nil
 		}
@@ -227,13 +232,16 @@ func (g *guardia) ejecutar(w http.ResponseWriter, r *http.Request, next http.Han
 	switch {
 	case c.estado == 0 && r.Context().Err() != nil, c.estado >= 500:
 		g.liberar(ctx)
-	case c.excedida:
-		g.opt.Logger.WarnContext(ctx, "respuesta demasiado grande para Idempotency-Key; no se guarda",
-			slog.Int("max", g.opt.MaxRespuesta))
-		g.liberar(ctx)
 	default:
 		if c.estado == 0 { // el handler no escribió: net/http responde 200 vacío
 			c.fijar(http.StatusOK)
+		}
+		if c.excedida {
+			// El comando ya se ejecutó: liberar la clave permitiría
+			// repetirlo. Se guarda sin cuerpo (R88).
+			g.opt.Logger.WarnContext(ctx, "respuesta demasiado grande para Idempotency-Key; se guarda sin cuerpo",
+				slog.Int("max", g.opt.MaxRespuesta))
+			c.cabeceras.Del("Content-Type")
 		}
 		g.guardar(ctx, c)
 	}

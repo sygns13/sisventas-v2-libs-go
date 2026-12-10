@@ -18,6 +18,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/sygns13/sisventas-v2-libs-go/idem"
 )
 
 // RelayOpts configura RunRelay. Los valores cero toman el default.
@@ -26,10 +28,13 @@ type RelayOpts struct {
 	Sondeo      time.Duration // red de seguridad si se pierde un NOTIFY (1 s)
 	TimeoutLote time.Duration // deadline de cada lote: leer, publicar y marcar (10 s)
 	EsperaMax   time.Duration // espera máxima entre reintentos si NATS o la BD fallan (5 s)
+	// ReintentoSinStream: un subject que ningún stream captura se aparta
+	// este tiempo (30 s) para no frenar a los demás; sus eventos esperan.
+	ReintentoSinStream time.Duration
 
-	Retencion             time.Duration // outbox publicado que se borra (7 días, R78)
-	RetencionIdempotencia time.Duration // claves de idempotencia que se borran (24 h, R84)
-	IntervaloLimpieza     time.Duration // cada cuánto se limpia (1 h)
+	Retencion         time.Duration // outbox publicado que se borra (7 días, R78)
+	IntervaloLimpieza time.Duration // cada cuánto se limpia (1 h)
+	// Las claves de idempotencia se borran al vencer idem.TTL (R84).
 
 	Logger *slog.Logger // nil = slog.Default()
 }
@@ -46,8 +51,8 @@ func (o RelayOpts) conDefaults() RelayOpts {
 	def(&o.Sondeo, time.Second)
 	def(&o.TimeoutLote, 10*time.Second)
 	def(&o.EsperaMax, 5*time.Second)
+	def(&o.ReintentoSinStream, 30*time.Second)
 	def(&o.Retencion, 7*24*time.Hour)
-	def(&o.RetencionIdempotencia, 24*time.Hour)
 	def(&o.IntervaloLimpieza, time.Hour)
 	if o.Logger == nil {
 		o.Logger = slog.Default()
@@ -65,13 +70,14 @@ func (o RelayOpts) conDefaults() RelayOpts {
 // (varios relays en paralelo no publican la misma fila), publica en orden con
 // Nats-Msg-Id = id y espera el PubAck antes de marcar publicado_en. Si NATS
 // no está, los eventos quedan en el outbox y se reintenta con espera
-// creciente. Además limpia el outbox publicado y las claves de idempotencia
-// vencidas (R78, R84).
+// creciente. Un subject que ningún stream captura se aparta
+// ReintentoSinStream sin frenar a los demás. Además limpia el outbox
+// publicado y las claves de idempotencia vencidas (R78, R84).
 func RunRelay(ctx context.Context, pool *pgxpool.Pool, js jetstream.JetStream, opt RelayOpts) error {
 	if pool == nil || js == nil {
 		return errors.New("eventos: RunRelay sin pool o sin JetStream")
 	}
-	r := &relay{pool: pool, js: js, opt: opt.conDefaults()}
+	r := &relay{pool: pool, js: js, opt: opt.conDefaults(), sinStream: map[string]time.Time{}}
 	despertar := make(chan struct{}, 1)
 
 	var wg sync.WaitGroup
@@ -92,7 +98,7 @@ func RunRelay(ctx context.Context, pool *pgxpool.Pool, js jetstream.JetStream, o
 		espera := time.Duration(0)
 		if err != nil {
 			fallos++
-			mErroresRelay.Add(ctx, 1)
+			mErroresRelay.Add(ctx, 1, metric.WithAttributes(attribute.String("motivo", "lote")))
 			if fallos == 1 || fallos%12 == 0 {
 				r.opt.Logger.WarnContext(ctx, "no se pudo publicar el outbox; se reintenta",
 					slog.Int("fallos", fallos), slog.Any("error", err))
@@ -119,6 +125,10 @@ func RunRelay(ctx context.Context, pool *pgxpool.Pool, js jetstream.JetStream, o
 	}
 }
 
+// tramoSano: si una conexión (LISTEN o consumidor) duró más que esto antes de
+// caer, la cuenta de fallos vuelve a empezar.
+const tramoSano = time.Minute
+
 // esperaCreciente: 100 ms, 200 ms, 400 ms… hasta max.
 func esperaCreciente(fallos int, max time.Duration) time.Duration {
 	d := 100 * time.Millisecond
@@ -132,14 +142,19 @@ type relay struct {
 	pool *pgxpool.Pool
 	js   jetstream.JetStream
 	opt  RelayOpts
+	// sinStream: subjects que ningún stream captura → hora del próximo
+	// intento. Solo lo usa la goroutine que drena.
+	sinStream map[string]time.Time
 }
 
 type filaOutbox struct {
-	ID       uuid.UUID
-	Subject  string
-	Payload  []byte
-	Traza    *string
-	CreadoEn time.Time
+	ID      uuid.UUID
+	Subject string
+	Payload []byte
+	Traza   *string
+	// Espera: segundos desde el INSERT hasta la lectura, medidos con el reloj
+	// de la BD (la latencia no mezcla relojes).
+	Espera float64
 }
 
 // drenar publica lotes hasta vaciar el outbox o fallar.
@@ -163,9 +178,15 @@ func (r *relay) lote(ctx context.Context) (int, error) {
 	}
 	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 
-	rows, _ := tx.Query(ctx, `SELECT id, subject, payload, trace_context, creado_en FROM outbox
-		WHERE publicado_en IS NULL ORDER BY creado_en, id LIMIT $1 FOR UPDATE SKIP LOCKED`, r.opt.Lote)
+	// Los subjects apartados no se leen: si no, sus filas (las más antiguas)
+	// llenarían cada lote y frenarían a los demás subjects.
+	apartados := r.apartados(time.Now())
+	rows, _ := tx.Query(ctx, `SELECT id, subject, payload, trace_context,
+			EXTRACT(EPOCH FROM clock_timestamp() - creado_en)::float8
+		FROM outbox WHERE publicado_en IS NULL AND subject <> ALL($2)
+		ORDER BY creado_en, id LIMIT $1 FOR UPDATE SKIP LOCKED`, r.opt.Lote, apartados)
 	filas, err := pgx.CollectRows(rows, pgx.RowToStructByPos[filaOutbox])
+	leido := time.Now()
 	if err != nil {
 		return 0, fmt.Errorf("eventos: relay: leer outbox: %w", err)
 	}
@@ -174,22 +195,26 @@ func (r *relay) lote(ctx context.Context) (int, error) {
 	}
 	ok := make([]uuid.UUID, 0, len(filas))
 	var errPub error
-	sinStream := map[string]bool{}
+	saltar := map[string]bool{}
 	for _, f := range filas {
-		if sinStream[f.Subject] {
+		if saltar[f.Subject] {
 			continue // conserva el orden dentro del subject
 		}
-		err := r.publicar(ctx, f)
+		err := r.publicar(ctx, f, leido)
 		if err == nil {
 			ok = append(ok, f.ID)
 			continue
 		}
-		errPub = err
-		if !errors.Is(err, jetstream.ErrNoStreamResponse) {
+		if !r.sinStreamPara(ctx, f.Subject, err) {
+			errPub = err
 			break // NATS caído o lento: lo que sigue espera al próximo intento
 		}
-		// Ningún stream captura el subject: no frena a los demás subjects.
-		sinStream[f.Subject] = true
+		// Ningún stream captura el subject: se aparta y no frena a los demás.
+		saltar[f.Subject] = true
+		r.sinStream[f.Subject] = time.Now().Add(r.opt.ReintentoSinStream)
+		mErroresRelay.Add(ctx, 1, metric.WithAttributes(attribute.String("motivo", "sin_stream")))
+		r.opt.Logger.WarnContext(ctx, "ningún stream captura el subject; sus eventos esperan en el outbox",
+			slog.String("subject", f.Subject), slog.Duration("reintento", r.opt.ReintentoSinStream))
 	}
 	if len(ok) > 0 {
 		if _, err := tx.Exec(ctx, `UPDATE outbox SET publicado_en = clock_timestamp() WHERE id = ANY($1)`, ok); err != nil {
@@ -204,10 +229,37 @@ func (r *relay) lote(ctx context.Context) (int, error) {
 	return len(filas), errPub
 }
 
+// apartados devuelve los subjects sin stream cuyo reintento aún no llega y
+// olvida los demás. Nunca nil: pgx codifica nil como NULL y "<> ALL(NULL)"
+// no devolvería filas.
+func (r *relay) apartados(ahora time.Time) []string {
+	s := make([]string, 0, len(r.sinStream))
+	for subj, hasta := range r.sinStream {
+		if ahora.Before(hasta) {
+			s = append(s, subj)
+		} else {
+			delete(r.sinStream, subj)
+		}
+	}
+	return s
+}
+
+// sinStreamPara: el error de publicar se debe a que ningún stream captura
+// el subject. Sin respuesta de JetStream puede ser eso o que JetStream aún
+// no está listo (NATS recién reiniciado): se distingue preguntando por el
+// stream del subject.
+func (r *relay) sinStreamPara(ctx context.Context, subject string, err error) bool {
+	if !errors.Is(err, jetstream.ErrNoStreamResponse) {
+		return false
+	}
+	_, err = r.js.StreamNameBySubject(ctx, subject)
+	return errors.Is(err, jetstream.ErrStreamNotFound)
+}
+
 // publicar envía una fila a JetStream y espera el PubAck. El span continúa
 // la traza del cambio de negocio (trace_context) y viaja en la cabecera
 // traceparent hasta el consumidor.
-func (r *relay) publicar(ctx context.Context, f filaOutbox) error {
+func (r *relay) publicar(ctx context.Context, f filaOutbox, leido time.Time) error {
 	if f.Traza != nil {
 		ctx = conTraza(ctx, *f.Traza)
 	}
@@ -226,7 +278,7 @@ func (r *relay) publicar(ctx context.Context, f filaOutbox) error {
 		return fmt.Errorf("eventos: relay: publicar %s: %w", f.Subject, err)
 	}
 	mPublicados.Add(ctx, 1, metric.WithAttributes(attribute.Bool("duplicado", ack.Duplicate)))
-	mLatencia.Record(ctx, time.Since(f.CreadoEn).Seconds())
+	mLatencia.Record(ctx, f.Espera+time.Since(leido).Seconds())
 	return nil
 }
 
@@ -249,9 +301,13 @@ func (c cabeceras) Keys() []string {
 func (r *relay) escuchar(ctx context.Context, despertar chan<- struct{}) {
 	fallos := 0
 	for ctx.Err() == nil {
+		inicio := time.Now()
 		err := r.escucharUnaVez(ctx, despertar)
 		if ctx.Err() != nil {
 			return
+		}
+		if time.Since(inicio) > tramoSano {
+			fallos = 0 // una caída aislada tras un buen rato se registra otra vez
 		}
 		fallos++
 		if fallos == 1 || fallos%12 == 0 {
@@ -310,7 +366,7 @@ func (r *relay) limpiarPeriodicamente(ctx context.Context) {
 const loteLimpieza = 1000
 
 // limpiar borra en lotes el outbox publicado antes de Retencion y las claves
-// de idempotencia creadas antes de RetencionIdempotencia.
+// de idempotencia vencidas (creadas antes de idem.TTL).
 func (r *relay) limpiar(ctx context.Context) error {
 	ahora := time.Now()
 	sentencias := []struct {
@@ -320,7 +376,7 @@ func (r *relay) limpiar(ctx context.Context) error {
 		{`DELETE FROM outbox WHERE id IN (
 			SELECT id FROM outbox WHERE publicado_en < $1 LIMIT $2)`, ahora.Add(-r.opt.Retencion)},
 		{`DELETE FROM idempotencia WHERE (tenant_id, clave) IN (
-			SELECT tenant_id, clave FROM idempotencia WHERE creado_en < $1 LIMIT $2)`, ahora.Add(-r.opt.RetencionIdempotencia)},
+			SELECT tenant_id, clave FROM idempotencia WHERE creado_en < $1 LIMIT $2)`, ahora.Add(-idem.TTL)},
 	}
 	for _, s := range sentencias {
 		for {

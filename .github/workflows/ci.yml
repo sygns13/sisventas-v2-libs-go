@@ -1,0 +1,26 @@
+# CI: flujos reutilizables de plataforma (01-plataforma design §7, T8).
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    uses: sygns13/sisventas-v2-plataforma/.github/workflows/go.yml@v1
+    permissions:
+      contents: read
+      packages: write
+    with:
+      servicio: libs-go
+      imagen: false # biblioteca: sin imagen (R106)
+
+  secretos:
+    uses: sygns13/sisventas-v2-plataforma/.github/workflows/secrets.yml@v1

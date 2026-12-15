@@ -53,6 +53,10 @@ type BD struct {
 	Owner  string // DSN de <nombre>_owner
 	App    string // DSN de <nombre>_app
 	Relay  string // DSN de <nombre>_relay
+	// Plataforma: DSN de <nombre>_plataforma (BYPASSRLS, solo CLI de
+	// plataforma; plataforma/postgres/init/20-roles-plataforma.sh). Vacío
+	// salvo con BDConPlataforma.
+	Plataforma string
 }
 
 // IniciarPostgres levanta un contenedor PostgreSQL. Terminar lo elimina; si
@@ -186,6 +190,41 @@ func (c *Contenedor) BD(t testing.TB) *BD {
 		t.Fatal(err)
 	}
 	return bd
+}
+
+// BDConPlataforma es BD más el rol <nombre>_plataforma, como lo crea
+// plataforma/postgres/init/20-roles-plataforma.sh para los servicios con CLI
+// de plataforma (p. ej. organizacion/orgctl): LOGIN, BYPASSRLS, NOINHERIT,
+// CONNECT y USAGE sobre public, sin otros privilegios (los concede la
+// migración del servicio). Crearlo antes de Migrar.
+func (c *Contenedor) BDConPlataforma(t testing.TB) *BD {
+	t.Helper()
+	bd := c.BD(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	rol, pw := bd.Nombre+"_plataforma", aleatorio()
+	id := pgx.Identifier{rol}.Sanitize()
+	for _, paso := range []struct{ bd, sql string }{
+		{"postgres", "CREATE ROLE " + id + " LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION BYPASSRLS NOINHERIT PASSWORD '" + pw + "'"},
+		{"postgres", "GRANT CONNECT ON DATABASE " + pgx.Identifier{bd.Nombre}.Sanitize() + " TO " + id},
+		{bd.Nombre, "GRANT USAGE ON SCHEMA public TO " + id},
+	} {
+		if err := c.superusuario(ctx, paso.bd, paso.sql); err != nil {
+			t.Fatalf("testkit: rol %s: %v", rol, err)
+		}
+	}
+	bd.Plataforma = c.dsn(rol, pw, bd.Nombre)
+	return bd
+}
+
+func (c *Contenedor) superusuario(ctx context.Context, bd, sentencia string) error {
+	conn, err := pgx.Connect(ctx, c.dsn("postgres", c.pass, bd))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close(context.WithoutCancel(ctx)) }()
+	_, err = conn.Exec(ctx, sentencia)
+	return err
 }
 
 // Migrar aplica datos.Migrate con el rol owner (fsys nil: solo plataforma).

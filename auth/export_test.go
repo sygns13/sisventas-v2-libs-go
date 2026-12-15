@@ -17,6 +17,3 @@ func FijarRelojTS(s *TokenSource, ahora func() time.Time) {
 	s.ahora = ahora
 	s.mu.Unlock()
 }
-
-// ExtraerBearer expone extraerBearer.
-var ExtraerBearer = extraerBearer

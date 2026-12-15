@@ -50,7 +50,7 @@ func autenticarGRPC(ctx context.Context, v Verifier) (context.Context, error) {
 			h = vs[0]
 		}
 	}
-	raw, err := extraerBearer(h)
+	raw, err := ExtraerBearer(h)
 	var p Principal
 	if err == nil {
 		p, err = v.Verify(ctx, raw)

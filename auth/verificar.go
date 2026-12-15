@@ -114,11 +114,14 @@ func validarConfig(cfg Config) (Config, []jose.SignatureAlgorithm, error) {
 // claimsToken: claims registrados + los del realm sisventas (design §2.1).
 type claimsToken struct {
 	jwt.Claims
-	Typ    string          `json:"typ"`
-	Azp    string          `json:"azp"`
-	Email  string          `json:"email"`
-	Roles  []string        `json:"roles"`
-	Tenant json.RawMessage `json:"tenant"`
+	Typ string `json:"typ"`
+	Azp string `json:"azp"`
+	// ClientID: solo en tokens client_credentials (mapper del scope
+	// service_account de Keycloak).
+	ClientID string          `json:"client_id"`
+	Email    string          `json:"email"`
+	Roles    []string        `json:"roles"`
+	Tenant   json.RawMessage `json:"tenant"`
 }
 
 type valorTenant struct {
@@ -233,7 +236,17 @@ func (v *verificador) principal(c claimsToken) (Principal, error) {
 		return Principal{}, err
 	}
 
-	if strings.HasPrefix(c.Azp, PrefijoServicio) {
+	servicio := strings.HasPrefix(c.Azp, PrefijoServicio)
+	switch {
+	case servicio && c.ClientID != c.Azp:
+		// Keycloak pone client_id (scope service_account) solo en los tokens
+		// client_credentials: sin él, es un token de usuario emitido para un
+		// cliente svc-* (no debe darse, R133) y no recibe permisos de servicio.
+		return Principal{}, errorf(ErrServicio, "azp %q sin client_id igual", c.Azp)
+	case !servicio && c.ClientID != "":
+		// Cuenta de servicio de un cliente fuera de la convención svc-*.
+		return Principal{}, errorf(ErrServicio, "client_id %q sin el prefijo %s", c.ClientID, PrefijoServicio)
+	case servicio:
 		// Cuenta de servicio (R121): sin tenant ni roles; permisos por azp.
 		if len(tenants) > 0 {
 			return Principal{}, errorf(ErrTenant, "token de servicio con claim tenant")
@@ -243,13 +256,18 @@ func (v *verificador) principal(c claimsToken) (Principal, error) {
 		return p, nil
 	}
 
+	plataforma := slices.Contains(c.Roles, RolPlataforma)
 	roles := slices.Clone(c.Roles)
 	switch len(tenants) {
 	case 0:
-		if !slices.Contains(c.Roles, RolPlataforma) {
+		if !plataforma {
 			return Principal{}, errorf(ErrTenant, "sin empresa (IDN-R1)")
 		}
 	case 1:
+		if plataforma {
+			// H-IDN-01: el token de platform-admin no lleva empresa (R131).
+			return Principal{}, errorf(ErrTenant, "%s con empresa", RolPlataforma)
+		}
 		for id, valor := range tenants {
 			tid, err := uuid.Parse(id)
 			if err != nil || tid == uuid.Nil || tid.String() != id {

@@ -55,6 +55,7 @@ func autenticarGRPC(ctx context.Context, v Verifier) (context.Context, error) {
 	if err == nil {
 		p, err = v.Verify(ctx, raw)
 	}
+	registrarVerificacion(ctx, "grpc", err)
 	if err != nil {
 		slog.DebugContext(ctx, "token rechazado", slog.String("motivo", Motivo(err)), slog.Any("error", err))
 		return ctx, StatusGRPC(err)

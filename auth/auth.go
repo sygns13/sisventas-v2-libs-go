@@ -5,7 +5,8 @@
 // (defensa en profundidad): firma asimétrica con el JWKS del IdP en caché,
 // iss, aud (debe contener Audience), exp/nbf con tolerancia y el claim
 // tenant con exactamente una empresa (R54). Las cabeceras X-* del borde no
-// se usan para decidir nada.
+// se usan para decidir nada. HTTPMiddleware y los interceptores gRPC cuentan
+// cada verificación en sv.auth.verificaciones{resultado, motivo, transporte}.
 //
 // Uso típico en un servicio HTTP:
 //
@@ -127,6 +128,9 @@ var (
 	ErrIssuer         = errors.New("auth: iss incorrecto")
 	ErrAudiencia      = errors.New("auth: aud incorrecto")
 	ErrTenant         = errors.New("auth: claim tenant inválido")
+	// ErrServicio: token de cuenta de servicio mal formado (azp svc-* sin
+	// client_id = azp, o client_id de un cliente que no es svc-*).
+	ErrServicio = errors.New("auth: token de servicio inválido")
 	// ErrJWKS: no hay claves cargadas (el IdP no respondió nunca). No es
 	// culpa del cliente: HTTP 503 / gRPC Unavailable.
 	ErrJWKS = errors.New("auth: JWKS no disponible")
@@ -153,6 +157,7 @@ var motivos = []struct {
 	{ErrIssuer, "issuer"},
 	{ErrAudiencia, "audiencia"},
 	{ErrTenant, "tenant"},
+	{ErrServicio, "servicio"},
 	{ErrJWKS, "jwks"},
 	{ErrSinPrincipal, "sin_principal"},
 	{ErrSinEmpresa, "sin_empresa"},

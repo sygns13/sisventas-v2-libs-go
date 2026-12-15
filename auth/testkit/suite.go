@@ -160,7 +160,16 @@ func (s Suite) Ejecutar(t *testing.T) {
 		{"servicio_con_tenant", func() string {
 			return i.Firmar(i.Servicio("svc-prueba").Con("tenant", Tenant(map[uuid.UUID][]string{TenantA: nil})))
 		}, NoAutenticado},
+		{"servicio_sin_client_id", func() string { return i.Firmar(i.Servicio("svc-prueba").Sin("client_id")) }, NoAutenticado},
+		{"usuario_de_cliente_svc", func() string {
+			// Token de usuario sin empresa emitido para un cliente svc-*: no es
+			// client_credentials (sin client_id) y no recibe permisos de servicio.
+			return i.Firmar(i.Plataforma().Con("roles", []string{}).Con("azp", "svc-prueba"))
+		}, NoAutenticado},
 		{"platform_admin", func() string { return i.Firmar(i.Plataforma()) }, plataforma},
+		{"platform_admin_con_empresa", func() string {
+			return i.Firmar(i.Plataforma().Con("tenant", Tenant(map[uuid.UUID][]string{TenantA: {"empresa-owner"}})))
+		}, NoAutenticado},
 	}
 
 	tid, roles, esUsuario := tenantDe(s.Valido)
@@ -180,6 +189,12 @@ func (s Suite) Ejecutar(t *testing.T) {
 	}
 	if s.SinPermiso != nil {
 		casos = append(casos, caso{"sin_permiso", func() string { return i.Firmar(s.SinPermiso) }, Prohibido})
+		if esUsuario && len(roles) > 0 {
+			// R54: los roles de Valido en el resource_access de la raíz (fuera
+			// de tenant) no conceden nada.
+			fuera := s.SinPermiso.Con("resource_access", map[string]any{Audience: map[string]any{"roles": roles}})
+			casos = append(casos, caso{"roles_fuera_de_tenant", func() string { return i.Firmar(fuera) }, Prohibido})
+		}
 	}
 
 	for _, c := range casos {

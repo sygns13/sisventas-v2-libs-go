@@ -273,6 +273,9 @@ func (s *sesion) login(email, pass string) (string, error) {
 	return s.canjear(loc, verifier)
 }
 
+// errOIDC: el IdP rechazó la autorización (error en el redirect a la app).
+var errOIDC = errors.New("error OIDC")
+
 // reauth: prompt=none con la sesión SSO (selección de empresa, H-IDN-10).
 func (s *sesion) reauth(scope string) (string, error) {
 	u, verifier := s.urlAuth(scope, "&prompt=none")
@@ -281,7 +284,7 @@ func (s *sesion) reauth(scope string) (string, error) {
 		return "", errors.New("sin redirect a la app")
 	}
 	if l, _ := url.Parse(loc); l != nil && l.Query().Get("error") != "" {
-		return "", fmt.Errorf("error OIDC %s", l.Query().Get("error"))
+		return "", fmt.Errorf("%w %s", errOIDC, l.Query().Get("error"))
 	}
 	return s.canjear(loc, verifier)
 }
@@ -413,11 +416,16 @@ servicios:
 		if _, err := v.Verify(ctx, tok); !errors.Is(err, auth.ErrTenant) {
 			t.Fatalf("sin elegir empresa: %v", err)
 		}
-		// organization:* da 0 o 2 claves: nunca una empresa.
-		if comodin, err := s.reauth("openid organization:*"); err == nil {
+		// organization:* da 0 o 2 claves (o el IdP lo rechaza): nunca una empresa.
+		switch comodin, err := s.reauth("openid organization:*"); {
+		case err == nil:
 			if _, err := v.Verify(ctx, comodin); !errors.Is(err, auth.ErrTenant) {
 				t.Fatalf("organization:*: %v", err)
 			}
+		case errors.Is(err, errOIDC):
+			t.Logf("organization:* rechazado por el IdP (%v): tampoco da una empresa", err)
+		default:
+			t.Fatalf("organization:*: %v", err)
 		}
 		for _, c := range []struct {
 			tid uuid.UUID

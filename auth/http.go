@@ -39,7 +39,7 @@ func FromContext(ctx context.Context) (Principal, bool) {
 // HTTPMiddleware exige un access token válido (Authorization: Bearer) y deja
 // el Principal y el tenant en el contexto. Sin token o con token inválido
 // responde 401 RFC 9457 con WWW-Authenticate (RFC 6750); si no hay JWKS,
-// 503.
+// 503. Cuenta cada verificación en sv.auth.verificaciones.
 func HTTPMiddleware(v Verifier) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +49,7 @@ func HTTPMiddleware(v Verifier) func(http.Handler) http.Handler {
 			if err == nil {
 				p, err = v.Verify(ctx, raw)
 			}
+			registrarVerificacion(ctx, "http", err)
 			if err != nil {
 				slog.DebugContext(ctx, "token rechazado", slog.String("motivo", Motivo(err)), slog.Any("error", err))
 				escribirError(w, r, err)

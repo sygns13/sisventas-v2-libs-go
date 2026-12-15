@@ -126,8 +126,13 @@ func TestVerify_RolesSoloDeLaEmpresaActiva(t *testing.T) {
 			"sisventas-api": map[string]any{"roles": []string{"cajero"}},
 			"otro-cliente":  map[string]any{"roles": []string{"empresa-owner"}},
 		},
+		"roles": []string{"empresa-admin"},
 	}}
-	p, err := v.Verify(t.Context(), idp.Firmar(idp.Usuario(testkit.TenantA).Con("tenant", tenant)))
+	// resource_access en la raíz (donde Keycloak pone los roles de cliente si
+	// un mapper los agrega) no cuenta: no está atado a ninguna empresa.
+	c := idp.Usuario(testkit.TenantA).Con("tenant", tenant).
+		Con("resource_access", map[string]any{"sisventas-api": map[string]any{"roles": []string{"empresa-owner"}}})
+	p, err := v.Verify(t.Context(), idp.Firmar(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,6 +242,15 @@ func TestVerify_Rechazos(t *testing.T) {
 		{"tenant_valor_no_objeto", idp.Firmar(ok.Con("tenant", map[string]any{testkit.TenantA.String(): "x"})), auth.ErrTenant},
 		{"tenant_lista", idp.Firmar(ok.Con("tenant", []string{testkit.TenantA.String()})), auth.ErrTenant},
 		{"servicio_con_tenant", idp.Firmar(idp.Servicio("svc-ventas").Con("tenant", testkit.Tenant(map[uuid.UUID][]string{testkit.TenantA: nil}))), auth.ErrTenant},
+		// R131: platform-admin con empresa → 401 (H-IDN-01: su token no la lleva).
+		{"platform_admin_con_empresa", idp.Firmar(idp.Plataforma().Con("tenant", testkit.Tenant(map[uuid.UUID][]string{testkit.TenantA: {"empresa-owner"}}))), auth.ErrTenant},
+		{"platform_admin_dos_empresas", idp.Firmar(idp.Plataforma().Con("tenant", testkit.Tenant(map[uuid.UUID][]string{testkit.TenantA: nil, testkit.TenantB: nil}))), auth.ErrTenant},
+		// R133: servicio = azp svc-* y client_id = azp (solo client_credentials).
+		{"servicio_sin_client_id", idp.Firmar(idp.Servicio("svc-ventas").Sin("client_id")), auth.ErrServicio},
+		{"servicio_client_id_distinto", idp.Firmar(idp.Servicio("svc-ventas").Con("client_id", "svc-otro")), auth.ErrServicio},
+		{"usuario_de_cliente_svc_sin_empresa", idp.Firmar(ok.Sin("tenant").Con("azp", "svc-ventas")), auth.ErrServicio},
+		{"client_id_fuera_de_svc", idp.Firmar(idp.Plataforma().Con("client_id", "admin-cli").Con("azp", "admin-cli")), auth.ErrServicio},
+		{"client_id_en_token_de_usuario", idp.Firmar(ok.Con("client_id", testkit.ClienteSPA)), auth.ErrServicio},
 	}
 	for _, c := range casos {
 		t.Run(c.nombre, func(t *testing.T) {
@@ -271,6 +285,7 @@ func TestMotivo(t *testing.T) {
 		auth.ErrIssuer:         "issuer",
 		auth.ErrAudiencia:      "audiencia",
 		auth.ErrTenant:         "tenant",
+		auth.ErrServicio:       "servicio",
 		auth.ErrJWKS:           "jwks",
 		auth.ErrSinPrincipal:   "sin_principal",
 		auth.ErrSinEmpresa:     "sin_empresa",

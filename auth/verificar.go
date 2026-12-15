@@ -312,9 +312,11 @@ func Check(v Verifier) httpx.Check {
 	}}
 }
 
-// extraerBearer lee "Authorization: Bearer <token>" (esquema sin distinguir
-// mayúsculas, RFC 6750 §2.1).
-func extraerBearer(h string) (string, error) {
+// ExtraerBearer lee el token de la cabecera "Authorization: Bearer <token>"
+// (esquema sin distinguir mayúsculas, RFC 6750 §2.1): ErrSinToken si falta,
+// ErrMalFormado si no es Bearer. Lo usan HTTPMiddleware, los interceptores
+// gRPC y authz.
+func ExtraerBearer(h string) (string, error) {
 	if h == "" {
 		return "", ErrSinToken
 	}

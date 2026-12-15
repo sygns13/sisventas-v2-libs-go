@@ -44,7 +44,7 @@ func HTTPMiddleware(v Verifier) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ctx := r.Context()
-			raw, err := extraerBearer(r.Header.Get("Authorization"))
+			raw, err := ExtraerBearer(r.Header.Get("Authorization"))
 			var p Principal
 			if err == nil {
 				p, err = v.Verify(ctx, raw)
@@ -52,7 +52,7 @@ func HTTPMiddleware(v Verifier) func(http.Handler) http.Handler {
 			registrarVerificacion(ctx, "http", err)
 			if err != nil {
 				slog.DebugContext(ctx, "token rechazado", slog.String("motivo", Motivo(err)), slog.Any("error", err))
-				escribirError(w, r, err)
+				EscribirError(w, r, err)
 				return
 			}
 			if h := r.Header.Get(HeaderTenantID); h != "" && !strings.EqualFold(h, p.TenantID.String()) {
@@ -74,7 +74,7 @@ func Require(perms ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if err := Autorizar(r.Context(), perms...); err != nil {
-				escribirError(w, r, err)
+				EscribirError(w, r, err)
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -119,8 +119,12 @@ func ConTenantDeServicio(ctx context.Context, id uuid.UUID) (context.Context, er
 	return tenant.With(ctx, id), nil
 }
 
-// escribirError traduce un error de auth a RFC 9457 (+ WWW-Authenticate).
-func escribirError(w http.ResponseWriter, r *http.Request, err error) {
+// EscribirError traduce un error de Verify o de Autorizar a una respuesta
+// RFC 9457 con WWW-Authenticate (RFC 6750): 401 si el token falta o no
+// sirve, 403 si no alcanza, 503 (Retry-After) sin JWKS. Lo usan
+// HTTPMiddleware, Require y authz (misma respuesta en el borde y en los
+// servicios).
+func EscribirError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, ErrJWKS):
 		w.Header().Set("Retry-After", "30")

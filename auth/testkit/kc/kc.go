@@ -197,6 +197,10 @@ type Sesion struct {
 	k   *Keycloak
 	t   testing.TB
 	cli *http.Client
+	// Secreto TOTP del usuario si ya lo tiene configurado (p. ej. al
+	// completar una invitación con CONFIGURE_TOTP); Login lo usa para el
+	// paso otp y lo guarda aquí cuando configura uno nuevo.
+	Secreto string
 }
 
 // NuevaSesion abre un navegador sin cookies.
@@ -256,7 +260,8 @@ func (s *Sesion) urlAuth(scope, extra string) (string, string) {
 }
 
 // Login: formulario (identity-first si hay organizaciones, R55), TOTP si lo
-// pide (lo configura si hace falta) y canje del code. Devuelve el access
+// pide (lo configura si hace falta; con uno ya configurado usa s.Secreto) y
+// canje del code. Devuelve el access
 // token.
 func (s *Sesion) Login(email, pass string) (string, error) {
 	u, verifier := s.urlAuth("openid", "")
@@ -283,7 +288,7 @@ func (s *Sesion) Login(email, pass string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	secreto := ""
+	secreto := s.Secreto
 	for range 6 {
 		if est == http.StatusFound {
 			if strings.HasPrefix(loc, s.k.Redirect) {
@@ -301,6 +306,7 @@ func (s *Sesion) Login(email, pass string) (string, error) {
 				return "", errors.New("totpSecret sin valor")
 			}
 			secreto = html.UnescapeString(m[1])
+			s.Secreto = secreto
 			est, body, loc, err = s.pedir(http.MethodPost, accion(body), url.Values{
 				"totp": {TOTP(secreto, time.Now())}, "totpSecret": {secreto}, "userLabel": {"prueba"}, "mode": {"manual"},
 			})

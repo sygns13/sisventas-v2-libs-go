@@ -805,6 +805,83 @@ func TestRelay_Limpieza(t *testing.T) {
 	}
 }
 
+// EnqueueLote escribe todos los eventos en orden, o ninguno si uno es inválido.
+func TestEnqueueLote(t *testing.T) {
+	srv := testkit.NATS(t)
+	_, js := srv.Conectar(t)
+	e := nuevoEntorno(t, js)
+	enq := func(evs []eventos.Event) error {
+		return datos.InTenantTx(ctxA, e.app, func(tx pgx.Tx) error { return eventos.EnqueueLote(ctxA, tx, evs) })
+	}
+	filas := func() (out []eventos.Event) {
+		t.Helper()
+		rows, err := e.relay.Query(context.Background(), "SELECT payload FROM outbox WHERE tenant_id = $1 ORDER BY creado_en, id", testkit.TenantA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload []byte
+		if _, err := pgx.ForEachRow(rows, []any{&payload}, func() error {
+			var ev eventos.Event
+			err := json.Unmarshal(payload, &ev)
+			out = append(out, ev)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	if err := enq(nil); err != nil {
+		t.Fatal(err)
+	}
+	var evs []eventos.Event
+	for i := range 50 {
+		ev, err := eventos.Nuevo(e.tipo, uuid.Must(uuid.NewV7()), int64(i+1), map[string]int{"n": i})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evs = append(evs, ev)
+	}
+	malos := slices.Clone(evs)
+	malos[49].AggregateVersion = 0
+	ajeno := slices.Clone(evs)
+	ajeno[49].TenantID = testkit.TenantB
+	for nombre, lote := range map[string][]eventos.Event{"versión 0": malos, "otro tenant": ajeno} {
+		if err := enq(lote); !errors.Is(err, eventos.ErrSobreInvalido) {
+			t.Fatalf("%s: %v", nombre, err)
+		}
+	}
+	// Un fallo de la BD a mitad del lote (id repetido) también deshace todo.
+	repetidos := slices.Clone(evs)
+	repetidos[0].ID = uuid.Must(uuid.NewV7())
+	repetidos[30].ID = repetidos[0].ID
+	if err := enq(repetidos); !datos.EsCodigo(err, datos.CodigoUnico) {
+		t.Fatalf("id repetido: %v", err)
+	}
+	if n := len(filas()); n != 0 {
+		t.Fatalf("%d filas tras lotes rechazados", n)
+	}
+
+	if err := enq(evs); err != nil {
+		t.Fatal(err)
+	}
+	guardados := filas()
+	if len(guardados) != len(evs) {
+		t.Fatalf("%d filas", len(guardados))
+	}
+	ids := map[uuid.UUID]bool{}
+	for i, g := range guardados {
+		if g.Subject != evs[i].Subject || g.AggregateVersion != int64(i+1) || g.TenantID != testkit.TenantA ||
+			g.CorrelationID != g.ID || g.TraceParent == "" {
+			t.Fatalf("evento %d: %+v", i, g)
+		}
+		ids[g.ID] = true
+	}
+	if len(ids) != len(evs) || evs[0].ID != uuid.Nil {
+		t.Fatalf("%d ids distintos; el llamador no debe ver cambios: %s", len(ids), evs[0].ID)
+	}
+}
+
 // Enqueue valida el sobre y escribe la fila con el tenant del contexto.
 func TestEnqueue(t *testing.T) {
 	srv := testkit.NATS(t)

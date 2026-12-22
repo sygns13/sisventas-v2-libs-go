@@ -226,21 +226,94 @@ func Actual(ctx context.Context) (Event, bool) {
 // causationid y traceparent del span actual) y lo valida. Sin tenant en el
 // contexto devuelve datos.ErrSinTenant.
 func Enqueue(ctx context.Context, tx pgx.Tx, e Event) error {
+	return encolar(ctx, tx, []Event{e})
+}
+
+// EnqueueLote es Enqueue para varios eventos del mismo tenant, en orden y en
+// un solo viaje a la BD (pgx.Batch): para un cambio que publica muchos (p. ej.
+// republicar los productos de una unidad de medida, R335). Todos o ninguno:
+// si un sobre es inválido no se escribe nada. Comparten un span "create".
+// Los sobres se arman en memoria: el llamador acota el tamaño del lote.
+func EnqueueLote(ctx context.Context, tx pgx.Tx, evs []Event) error {
+	if len(evs) == 0 {
+		return nil
+	}
+	return encolar(ctx, tx, evs)
+}
+
+// creado_en = clock_timestamp() (hora del INSERT), no now() (inicio de la
+// transacción): sv.outbox.latencia no suma lo que dura el cambio de negocio.
+const insertarOutbox = `INSERT INTO outbox (id, tenant_id, subject, tipo, payload, trace_context, creado_en)
+	 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())`
+
+// encolar completa, valida e inserta evs (al menos uno).
+func encolar(ctx context.Context, tx pgx.Tx, evs []Event) error {
 	tid, ok := tenant.From(ctx)
 	if !ok {
 		return datos.ErrSinTenant
 	}
+	listos := make([]Event, len(evs))
+	subjects := make([]string, len(evs))
+	for i, e := range evs {
+		var err error
+		if listos[i], subjects[i], err = completar(ctx, tid, e); err != nil {
+			return err
+		}
+	}
+
+	attrs := atributos(subjects[0], listos[0].ID, "create")
+	if len(evs) > 1 {
+		attrs = append(attrs, attribute.Int("messaging.batch.message_count", len(evs)))
+	}
+	ctx, span := otel.Tracer(nombreInstr).Start(ctx, subjects[0]+" create",
+		trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(attrs...))
+	defer span.End()
+
+	lote := &pgx.Batch{}
+	for i := range listos {
+		e := &listos[i]
+		if e.TraceParent == "" {
+			e.TraceParent = traceParent(ctx)
+		}
+		if err := e.validar(); err != nil {
+			span.SetStatus(codes.Error, "sobre inválido")
+			return err
+		}
+		payload, err := json.Marshal(*e)
+		if err != nil {
+			return fmt.Errorf("eventos: serializar sobre: %w", err)
+		}
+		lote.Queue(insertarOutbox, e.ID, tid, subjects[i], e.Type, json.RawMessage(payload), e.TraceParent)
+	}
+	var err error
+	if len(listos) == 1 {
+		q := lote.QueuedQueries[0]
+		_, err = tx.Exec(ctx, q.SQL, q.Arguments...)
+	} else {
+		err = tx.SendBatch(ctx, lote).Close()
+	}
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, "insertar en outbox")
+		return fmt.Errorf("eventos: insertar en outbox: %w", err)
+	}
+	return nil
+}
+
+// completar llena los campos del sobre que faltan (salvo traceparent) y
+// devuelve el subject NATS.
+func completar(ctx context.Context, tid uuid.UUID, e Event) (Event, string, error) {
 	if e.TenantID != uuid.Nil && e.TenantID != tid {
-		return fmt.Errorf("%w: tenantid distinto del tenant del contexto", ErrSobreInvalido)
+		return e, "", fmt.Errorf("%w: tenantid distinto del tenant del contexto", ErrSobreInvalido)
 	}
 	e.TenantID = tid
 	subj, err := SubjectNATS(e.Type)
 	if err != nil {
-		return err
+		return e, "", err
 	}
 	if e.ID == uuid.Nil {
 		if e.ID, err = uuid.NewV7(); err != nil {
-			return fmt.Errorf("eventos: generar id: %w", err)
+			return e, "", fmt.Errorf("eventos: generar id: %w", err)
 		}
 	}
 	if e.Time.IsZero() {
@@ -261,33 +334,7 @@ func Enqueue(ctx context.Context, tx pgx.Tx, e Event) error {
 	if e.CorrelationID == uuid.Nil {
 		e.CorrelationID = e.ID
 	}
-
-	ctx, span := otel.Tracer(nombreInstr).Start(ctx, subj+" create",
-		trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(atributos(subj, e.ID, "create")...))
-	defer span.End()
-	if e.TraceParent == "" {
-		e.TraceParent = traceParent(ctx)
-	}
-	if err := e.validar(); err != nil {
-		span.SetStatus(codes.Error, "sobre inválido")
-		return err
-	}
-	payload, err := json.Marshal(e)
-	if err != nil {
-		return fmt.Errorf("eventos: serializar sobre: %w", err)
-	}
-	// creado_en = clock_timestamp() (hora del INSERT), no now() (inicio de la
-	// transacción): sv.outbox.latencia no suma lo que dura el cambio de negocio.
-	_, err = tx.Exec(ctx,
-		`INSERT INTO outbox (id, tenant_id, subject, tipo, payload, trace_context, creado_en)
-		 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())`,
-		e.ID, tid, subj, e.Type, json.RawMessage(payload), e.TraceParent)
-	if err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, "insertar en outbox")
-		return fmt.Errorf("eventos: insertar en outbox: %w", err)
-	}
-	return nil
+	return e, subj, nil
 }
 
 func atributos(subj string, id uuid.UUID, op string) []attribute.KeyValue {

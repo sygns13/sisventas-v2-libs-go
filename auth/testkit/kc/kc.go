@@ -50,6 +50,7 @@ var (
 const (
 	VendA      = "vend-a@a.test"     // vendedor en A
 	AdminB     = "admin-b@b.test"    // empresa-admin en B
+	AlmacenB   = "almacen-b@b.test"  // almacenero en B
 	Multi      = "multi@x.test"      // empresa-admin en A y vendedor en B
 	Plataforma = "plataforma@x.test" // platform-admin (TOTP siempre)
 )

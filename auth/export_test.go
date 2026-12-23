@@ -17,3 +17,6 @@ func FijarRelojTS(s *TokenSource, ahora func() time.Time) {
 	s.ahora = ahora
 	s.mu.Unlock()
 }
+
+// FijarReloj reemplaza el reloj con el que se validan exp, nbf e iat.
+func FijarReloj(v Verifier, ahora func() time.Time) { v.(*verificador).ahora = ahora }

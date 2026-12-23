@@ -13,6 +13,10 @@ var (
 	ErrPrefijoRUC = errors.New("peru: prefijo de RUC inválido")
 	// ErrDigitoVerificador: el undécimo dígito del RUC no coincide.
 	ErrDigitoVerificador = errors.New("peru: dígito verificador inválido")
+	// ErrVacio: ValidarDocumento sin número.
+	ErrVacio = errors.New("peru: número de documento vacío")
+	// ErrCaracteres: tiene caracteres que su tipo de documento no admite.
+	ErrCaracteres = errors.New("peru: caracteres no admitidos")
 )
 
 // Longitudes de los documentos.

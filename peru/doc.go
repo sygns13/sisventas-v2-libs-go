@@ -1,5 +1,5 @@
-// Package peru valida documentos de identidad del Perú (03-organizacion T9;
-// 05-clientes T2 lo amplía a todos los tipos del catálogo SUNAT 06).
+// Package peru valida documentos de identidad del Perú: RUC y DNI
+// (03-organizacion T9) y los demás tipos del catálogo SUNAT 06 (05-clientes T2).
 //
 // # RUC (11 dígitos)
 //
@@ -35,4 +35,35 @@
 // 8 dígitos, sin dígito verificador dentro del número: el dígito o letra que
 // el documento impreso muestra junto al número (p. ej. "12345678-9") no es
 // parte del DNI y no se valida aquí.
+//
+// # Otros tipos del catálogo 06 (ValidarDocumento)
+//
+// Los límites de longitud y solo_digitos vienen de la fila del catálogo
+// (contratos/catalogos/sunat-06, tabla tipos_documento_identidad), que pasa el
+// llamador. SUNAT no define longitudes en el catálogo: son datos propios (R181).
+//
+//	Tipo                       Longitud  Caracteres
+//	4 carnet de extranjería    1 a 12    A-Z 0-9
+//	7 pasaporte                1 a 12    A-Z 0-9
+//	0, A, B, C, D, E, F, G, H  1 a 15    A-Z 0-9 y, en el interior, - / .
+//
+// Fuente: SUNAT, reglas de validación de comprobantes electrónicos,
+// AjustesValidacionesCPEv20261125.xlsx (copia en facturacion/docs/fuentes;
+// verificado el 2026-12-22):
+//   - Hoja "Factura2_0": fila 90 (tipo 6: 11 dígitos, error 2017), fila 95
+//     (tipo 1: 8 dígitos, error 2801) y fila 94 (tipos 4, 7, 0, A, B, C, D, E y
+//     G: hasta 15 caracteres cualesquiera sin espacios, error 2802).
+//   - Hoja "Boleta2_0": filas 86, 90 y 91 (lo mismo, e incluye F; las de 1 y del
+//     resto solo observan: 4207 y 4208).
+//   - Hoja "Resumen Diario1_1": fila 45 (hasta 20 caracteres; se usa 15, el
+//     menor de los tres).
+//   - El tipo H está en el catálogo, pero esas filas no lo nombran: se le aplica
+//     la misma regla (decisión propia).
+//
+// Lo que aquí es más estricto que SUNAT es decisión propia: 12 caracteres en 4 y
+// 7 (R181), solo ASCII y solo los signos - / . en el interior (R369).
+//
+// "Sin documento" no es un código del catálogo 06: el cliente "Clientes varios"
+// lleva tipo 0 y número "-", que ValidarDocumento rechaza a propósito; el
+// servicio clientes lo crea sin validarlo (R370).
 package peru

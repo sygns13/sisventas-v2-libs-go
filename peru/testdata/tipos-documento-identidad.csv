@@ -1,0 +1,14 @@
+codigo,abreviatura,descripcion,longitud_min,longitud_max,solo_digitos
+0,DOC.TRIB.NO.DOM,DOC.TRIB.NO.DOM.SIN.RUC,,,false
+1,DNI,Documento Nacional de Identidad,8,8,true
+4,CARNET EXT.,Carnet de extranjería,,12,false
+6,RUC,Registro Unico de Contributentes,11,11,true
+7,PASAPORTE,Pasaporte,,12,false
+A,CED. DIPLOMÁTICA,Cédula Diplomática de identidad,,,false
+B,DOC.IDENT.PAÍS RES.,DOC.IDENT.PAIS.RESIDENCIA-NO.D,,,false
+C,TIN,Tax Identification Number - TIN – Doc Trib PP.NN,,,false
+D,IN,Identification Number - IN – Doc Trib PP. JJ,,,false
+E,TAM,TAM- Tarjeta Andina de Migración,,,false
+F,PTP,Permiso Temporal de Permanencia - PTP,,,false
+G,SALVOCONDUCTO,Salvoconducto,,,false
+H,CPP,Carné Permiso Temp.Perman. - CPP,,,false

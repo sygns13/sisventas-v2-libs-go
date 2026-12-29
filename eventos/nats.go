@@ -85,6 +85,8 @@ var (
 	mLatencia, _ = medidor.Float64Histogram("sv.outbox.latencia", metric.WithUnit("s"),
 		metric.WithDescription("Desde el INSERT en outbox hasta el PubAck de JetStream"),
 		metric.WithExplicitBucketBoundaries(bucketsLatencia...))
+	mNotificaciones, _ = medidor.Int64Counter("sv.ui.notificaciones",
+		metric.WithDescription("Eventos reflejados en core NATS para las suscripciones GraphQL, por resultado (ok, error)"))
 	mProcesados, _ = medidor.Int64Counter("sv.eventos.procesados",
 		metric.WithDescription("Mensajes procesados por consumidor y resultado (ok, duplicado, reintento, dlq, dlq_fallida)"))
 	mDLQ, _ = medidor.Int64Counter("sv.eventos.dlq",

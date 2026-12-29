@@ -36,6 +36,10 @@ type RelayOpts struct {
 	IntervaloLimpieza time.Duration // cada cuánto se limpia (1 h)
 	// Las claves de idempotencia se borran al vencer idem.TTL (R84).
 
+	// EspejoUI: eventos que además se notifican a las suscripciones GraphQL,
+	// después del PubAck (13-graphql-lectura design §3). nil = ninguno.
+	EspejoUI EspejoUI
+
 	Logger *slog.Logger // nil = slog.Default()
 }
 
@@ -71,13 +75,18 @@ func (o RelayOpts) conDefaults() RelayOpts {
 // Nats-Msg-Id = id y espera el PubAck antes de marcar publicado_en. Si NATS
 // no está, los eventos quedan en el outbox y se reintenta con espera
 // creciente. Un subject que ningún stream captura se aparta
-// ReintentoSinStream sin frenar a los demás. Además limpia el outbox
-// publicado y las claves de idempotencia vencidas (R78, R84).
+// ReintentoSinStream sin frenar a los demás. Los eventos de opt.EspejoUI se
+// notifican además en core NATS. También limpia el outbox publicado y las
+// claves de idempotencia vencidas (R78, R84).
 func RunRelay(ctx context.Context, pool *pgxpool.Pool, js jetstream.JetStream, opt RelayOpts) error {
 	if pool == nil || js == nil {
 		return errors.New("eventos: RunRelay sin pool o sin JetStream")
 	}
-	r := &relay{pool: pool, js: js, opt: opt.conDefaults(), sinStream: map[string]time.Time{}}
+	espejo, err := opt.EspejoUI.porSubject()
+	if err != nil {
+		return err
+	}
+	r := &relay{pool: pool, js: js, opt: opt.conDefaults(), espejo: espejo, sinStream: map[string]time.Time{}}
 	despertar := make(chan struct{}, 1)
 
 	var wg sync.WaitGroup
@@ -142,6 +151,8 @@ type relay struct {
 	pool *pgxpool.Pool
 	js   jetstream.JetStream
 	opt  RelayOpts
+	// espejo: subject NATS del evento → notificación.
+	espejo map[string]Notificacion
 	// sinStream: subjects que ningún stream captura → hora del próximo
 	// intento. Solo lo usa la goroutine que drena.
 	sinStream map[string]time.Time
@@ -279,6 +290,7 @@ func (r *relay) publicar(ctx context.Context, f filaOutbox, leido time.Time) err
 	}
 	mPublicados.Add(ctx, 1, metric.WithAttributes(attribute.Bool("duplicado", ack.Duplicate)))
 	mLatencia.Record(ctx, f.Espera+time.Since(leido).Seconds())
+	r.notificar(ctx, f)
 	return nil
 }
 

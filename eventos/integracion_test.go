@@ -84,7 +84,8 @@ func (e entorno) encolar(t *testing.T, ctx context.Context, n int) []uuid.UUID {
 	for len(ids) < n {
 		err := datos.InTenantTx(ctx, e.app, func(tx pgx.Tx) error {
 			for i := 0; i < 100 && len(ids) < n; i++ {
-				ev, err := eventos.Nuevo(e.tipo, uuid.Must(uuid.NewV7()), 1, map[string]int{"n": len(ids)})
+				agregado := uuid.Must(uuid.NewV7())
+				ev, err := eventos.Nuevo(e.tipo, agregado, 1, map[string]any{"n": len(ids), "pruebaId": agregado})
 				if err != nil {
 					return err
 				}
@@ -185,7 +186,7 @@ func mensajesEnStream(t *testing.T, js jetstream.JetStream, stream string) uint6
 }
 
 // Terminado cuando: con NATS detenido, 1.000 eventos encolados se publican
-// todos al reiniciarlo, sin duplicados en el consumidor.
+// todos al reiniciarlo, sin duplicados en el consumidor, y se notifican a la UI.
 func TestOutbox_NATSDetenido(t *testing.T) {
 	testkit.Postgres(t) // salta con -short antes de levantar NATS
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
@@ -206,8 +207,9 @@ func TestOutbox_NATSDetenido(t *testing.T) {
 	t.Cleanup(nc.Close)
 	e := nuevoEntorno(t, js)
 
+	notificados := e.notificados(t, nc)
 	correr(t, func(ctx context.Context) error {
-		return eventos.RunRelay(ctx, e.relay, js, eventos.RelayOpts{EsperaMax: time.Second})
+		return eventos.RunRelay(ctx, e.relay, js, eventos.RelayOpts{EsperaMax: time.Second, EspejoUI: e.espejo()})
 	})
 	correr(t, func(ctx context.Context) error { return eventos.Consume(ctx, js, e.spec("caos"), efecto) })
 
@@ -250,6 +252,9 @@ func TestOutbox_NATSDetenido(t *testing.T) {
 	}
 	if n := mensajesEnStream(t, js, e.stream); n != 1001 {
 		t.Fatalf("el stream tiene %d mensajes, se esperaban 1001", n)
+	}
+	if n := len(notificados()); n != 1001 {
+		t.Errorf("%d notificaciones distintas a la UI, se esperaban 1001", n)
 	}
 	chk, cancelChk = context.WithTimeout(ctx, 2*time.Second)
 	defer cancelChk()

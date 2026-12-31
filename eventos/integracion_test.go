@@ -548,6 +548,53 @@ func TestConsumidor_IdempotenteYTenant(t *testing.T) {
 	}
 }
 
+// TrasCommit corre una sola vez aunque el commit falle y el evento se vuelva a
+// entregar, y no corre si el handler devuelve error.
+func TestConsumidor_TrasCommit(t *testing.T) {
+	srv := testkit.NATS(t)
+	_, js := srv.Conectar(t)
+	e := nuevoEntorno(t, js)
+
+	var entregas, corrio atomic.Int32
+	spec := e.spec("tras-" + e.contexto)
+	spec.BackOff = []time.Duration{10 * time.Millisecond}
+	correr(t, func(ctx context.Context) error {
+		return eventos.Consume(ctx, js, spec, func(ctx context.Context, tx pgx.Tx, ev eventos.Event) error {
+			n := entregas.Add(1)
+			eventos.TrasCommit(ctx, func() { corrio.Add(1) })
+			if corrio.Load() != 0 {
+				return eventos.Permanente(errors.New("corrió antes del commit"))
+			}
+			switch n {
+			case 1:
+				return errors.New("falla el handler")
+			case 2: // el handler termina bien y el commit falla
+				return tx.Conn().Close(ctx)
+			}
+			return efecto(ctx, tx, ev)
+		})
+	})
+
+	ev := eventoValido(t)
+	ev.Type, ev.Source, ev.TenantID = e.tipo, "/sisventas/"+e.contexto, testkit.TenantA
+	sobre, _ := json.Marshal(ev)
+	if _, err := js.Publish(context.Background(), e.subject, sobre); err != nil {
+		t.Fatal(err)
+	}
+	esperar(t, 30*time.Second, "evento aplicado", func() bool {
+		return contador(t, "sv.eventos.procesados", attribute.String("consumidor", spec.Durable), attribute.String("resultado", "ok")) == 1
+	})
+	if a, _ := e.efectos(t, ctxA); a != 1 || entregas.Load() != 3 || corrio.Load() != 1 {
+		t.Fatalf("efectos %d, entregas %d, TrasCommit %d; se esperaban 1, 3 y 1", a, entregas.Load(), corrio.Load())
+	}
+
+	fuera := false
+	eventos.TrasCommit(context.Background(), func() { fuera = true })
+	if !fuera {
+		t.Error("fuera de Consume debe correr en el acto")
+	}
+}
+
 // Un handler que encola otro evento: causationid y correlationid encadenan y
 // la traza es una sola desde la petición hasta el consumidor (H-PLT-06).
 func TestConsumidor_CausaYTraza(t *testing.T) {

@@ -277,7 +277,9 @@ func (c *consumidor) aplicar(ctx context.Context, e Event) (err error) {
 			err = fmt.Errorf("pánico en el handler: %v", p)
 		}
 	}()
-	return datos.InTenantTx(ctx, c.spec.Pool, func(tx pgx.Tx) error {
+	var tras []func()
+	ctx = context.WithValue(ctx, ctxTrasCommit{}, &tras)
+	err = datos.InTenantTx(ctx, c.spec.Pool, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO inbox (tenant_id, consumidor, event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
 			e.TenantID, c.spec.Durable, e.ID)
@@ -289,6 +291,29 @@ func (c *consumidor) aplicar(ctx context.Context, e Event) (err error) {
 		}
 		return c.h(ctx, tx, e)
 	})
+	if err != nil {
+		return err
+	}
+	for _, fn := range tras {
+		fn()
+	}
+	return nil
+}
+
+type ctxTrasCommit struct{}
+
+// TrasCommit corre fn cuando la transacción del evento que procesa el handler
+// de Consume quedó confirmada; si no se confirma, no corre. Es para lo que no
+// se deshace con la transacción (métricas, logs): si falla el commit, el
+// evento se vuelve a entregar y se contaría dos veces. No es un lugar para
+// efectos de negocio: si el proceso cae justo después del commit, fn se
+// pierde. Con un ctx que no es de Consume, corre en el acto.
+func TrasCommit(ctx context.Context, fn func()) {
+	if tras, ok := ctx.Value(ctxTrasCommit{}).(*[]func()); ok {
+		*tras = append(*tras, fn)
+		return
+	}
+	fn()
 }
 
 // Cabeceras de un mensaje en la DLQ.
